@@ -743,6 +743,7 @@ read -r -d '' DEFAULT_RULES <<'RULES' || true
 - NEVER commit unless the user explicitly says "commit". Suggest a conventional commit message instead. One approval ≠ blanket permission.
 - Only push task branches, as `git push [-u] origin <branch>`. Never push to main/master; every other push form is blocked.
 - Never put attribution in commit messages or PR descriptions: no Claude-Session or session links, no Co-Authored-By, no generated-with notes.
+- Stay on the current git branch unless explicitly told otherwise. Never create or switch to a branch on your own.
 RULES
 
 RULES_FILE="$VIBE_HOME/rules.md"
