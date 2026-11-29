@@ -47,6 +47,7 @@ EXTRA_ENVS=()
 SHARED_DIRS=()
 LOCAL_DIRS=()
 PERMISSION_MODE="bypassPermissions"
+DOCKER_ON=0
 REMOVE_ON_EXIT=0
 PROFILE=""
 PROFILE_PERSIST=0
@@ -68,6 +69,8 @@ Usage: $TOOL [flags] [directory] [-- args...]
 Flags:${a_flag}
   -b    Build the container image before starting
   -B    Build with no cache (implies -b)
+  -d    Give the agent the host's docker daemon. Every docker command asks
+        for approval, even in bypass mode
   -D    Debug mode (shell into the container)
   -e E  Set an env var in the container, docker style: -e NAME=VALUE sets it,
         -e NAME forwards the host's value (repeatable)
@@ -112,12 +115,13 @@ add_mount() {
 }
 
 # Parse flags
-while getopts "abBDe:gGhL:pP:Q:q:rS:u:U:x" opt; do
+while getopts "abBdDe:gGhL:pP:Q:q:rS:u:U:x" opt; do
   case $opt in
     a) ((IS_PI)) && { echo "Error: -a has no pi equivalent; pi never asks before tool calls" >&2; exit 1; }
        PERMISSION_MODE="auto";;
     b) BUILD=1;;
     B) NO_CACHE=1; BUILD=1;;
+    d) DOCKER_ON=1;;
     D) DEBUG=1;;
     e) EXTRA_ENVS+=(-e "$OPTARG");;
     g) GITIGNORE_ON=1;;
@@ -231,6 +235,10 @@ elif [[ -n "${SSH_RELAY_PORT:-}" ]]; then
 elif [[ -S /tmp/ssh_auth_sock ]]; then
   sudo chmod 666 /tmp/ssh_auth_sock
   export SSH_AUTH_SOCK=/tmp/ssh_auth_sock
+fi
+
+if [[ -S /tmp/agent-relay/docker.sock ]]; then
+  export DOCKER_HOST=unix:///tmp/agent-relay/docker.sock
 fi
 
 if [[ -S /tmp/agent-relay/gpg.sock ]]; then
@@ -416,6 +424,13 @@ RUN if [ "$AGENT" = pi ]; then \
     else \
       apt-get update -y && apt-get install -y --no-install-recommends nodejs npm; \
     fi \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://download.docker.com/linux/debian/gpg -o /usr/share/keyrings/docker.asc \
+  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+    > /etc/apt/sources.list.d/docker.list \
+  && apt-get update -y \
+  && apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin docker-buildx-plugin \
   && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
@@ -881,6 +896,27 @@ if blocked_commit and not os.path.exists(SENT):
 sys.exit(0)
 PY
 
+# Errs toward asking: a false positive costs one prompt, a miss hands the agent
+# root on the host. Native host sessions share this settings file and skip it.
+cat > "$HOOKS_DIR/gate.py" <<'PY'
+import sys, json, re, os
+if not os.environ.get("VIBE_AGENT"):
+    sys.exit(0)
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+cmd = (data.get("tool_input") or {}).get("command") or ""
+GATED = {"docker", "docker-compose", "podman", "nerdctl"}
+words = {os.path.basename(w) for w in re.split(r"[\s;&|()<>`'\"=]+", cmd)}
+if words & GATED or re.search(r"docker\.sock|DOCKER_HOST", cmd):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "ask",
+        "permissionDecisionReason": "vibe: docker drives the host's daemon, "
+                                    "which is root on the host. Approve each call."}}))
+sys.exit(0)
+PY
+
 cat > "$HOOKS_DIR/comment_guard.py" <<'PY'
 import sys, json, os, re
 CODE = {".js", ".jsx", ".ts", ".tsx", ".py", ".go", ".rs", ".c", ".h", ".cc",
@@ -1004,6 +1040,13 @@ function hook(name: string, payload: object) {
   });
 }
 
+function gateReason(command: string): string | undefined {
+  try {
+    const out = JSON.parse(hook("gate.py", { tool_input: { command } }).stdout);
+    return out.hookSpecificOutput?.permissionDecisionReason;
+  } catch { return undefined; }
+}
+
 export default function (pi: any) {
   // Messages an extension injects are not a new user turn.
   pi.on("input", (event: any, ctx: any) => {
@@ -1013,13 +1056,19 @@ export default function (pi: any) {
     return { action: "continue" };
   });
 
-  pi.on("tool_call", (event: any, ctx: any) => {
+  pi.on("tool_call", async (event: any, ctx: any) => {
     if (event.toolName !== "bash") return;
     const r = hook("commit_guard.py", {
       tool_input: { command: event.input.command },
       session_id: ctx.sessionManager.getSessionId(),
     });
     if (r.status === 2) return { block: true, reason: r.stderr };
+    const ask = gateReason(event.input.command);
+    if (!ask) return;
+    if (!ctx.hasUI) return { block: true, reason: `${ask} No UI to approve it in.` };
+    if (!(await ctx.ui.confirm("vibe: approve this command?", `${ask}\n\n${event.input.command}`))) {
+      return { block: true, reason: "The user declined this command." };
+    }
   });
 
   // The edit already landed, so a "block" can only be reported back to the model.
@@ -1062,9 +1111,29 @@ function runHook(name: string, payload: object) {
   });
 }
 
+function gateReason(command: string): string | undefined {
+  try {
+    const out = JSON.parse(runHook("gate.py", { tool_input: { command } }).stdout);
+    return out.hookSpecificOutput?.permissionDecisionReason;
+  } catch { return undefined; }
+}
+
 export default {
   id: "vibe-guard",
   async setup(ctx: any) {
+    let canAsk = false;
+    if (process.env.VIBE_CAN_ASK === "1" && typeof ctx.permission?.hook === "function") {
+      await ctx.permission.hook("evaluate", (event: any) => {
+        if (event.action !== "shell") return;
+        const ask = (event.resources ?? []).map((c: string) => gateReason(c)).find(Boolean);
+        if (ask && event.effect !== "deny") {
+          event.effect = "ask";
+          event.message = ask;
+        }
+      });
+      canAsk = true;
+    }
+
     // vibe passes the per-container system prompt in the environment
     const system = process.env.VIBE_SYSTEM_PROMPT;
     if (system) {
@@ -1085,6 +1154,11 @@ export default {
         session_id: event.sessionID,
       });
       if (r.status === 2) throw new Error(r.stderr);
+      // --auto and run approve every "ask", so a gated command is refused there
+      const ask = gateReason(event.input?.command ?? "");
+      if (ask && !canAsk) {
+        throw new Error(`${ask} This ocd session cannot ask; restart it interactively with -a.`);
+      }
     });
 
     // The edit already landed, so a block can only be reported to the model.
@@ -1143,7 +1217,7 @@ def cmd(name):
 vibe = {
     "UserPromptSubmit": [{"hooks": [cmd("prompt_gate.py")]}],
     "PreToolUse": [
-        {"matcher": "Bash", "hooks": [cmd("commit_guard.py")]},
+        {"matcher": "Bash", "hooks": [cmd("commit_guard.py"), cmd("gate.py")]},
     ],
     "PostToolUse": [
         {"matcher": "Edit|Write|MultiEdit", "hooks": [cmd("comment_guard.py")]},
@@ -1252,6 +1326,22 @@ if [[ -n "$WORKTREE" ]]; then
 fi
 
 export DOCKER_CONTEXT=default
+
+# Relayed like the agent sockets below, so a daemon restart, which recreates
+# the socket, does not leave the container holding a dead one.
+DOCKER_SOCK=""
+if ((DOCKER_ON)); then
+  if ((IS_MACOS)) || ! command -v socat &>/dev/null; then
+    echo "Error: -d needs Linux and socat" >&2
+    exit 1
+  fi
+  DOCKER_SOCK="$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+  if [[ "$DOCKER_SOCK" != unix://* || ! -S "${DOCKER_SOCK#unix://}" ]]; then
+    echo "Error: -d needs a local docker daemon on a unix socket, found '${DOCKER_SOCK}'" >&2
+    exit 1
+  fi
+  DOCKER_SOCK="${DOCKER_SOCK#unix://}"
+fi
 
 get_container_id() {
   docker ps -qf "name=^${CONTAINER_NAME}$"
@@ -1388,6 +1478,13 @@ if command -v socat &>/dev/null; then
     # socat's default half-close timeout and would truncate the response.
     if have_clip_sock; then
       start_relay clip "$CLIP_FWD_SOCK" -t 30
+    fi
+    # The container is shared, so a session without -d cuts off any earlier
+    # session's docker access rather than inheriting it.
+    if [[ -n "$DOCKER_SOCK" ]]; then
+      start_relay docker "$DOCKER_SOCK"
+    else
+      rm -f "${AGENT_RELAY_DIR}/docker.sock" "${AGENT_RELAY_DIR}/docker.target"
     fi
   fi
 fi
@@ -1682,6 +1779,10 @@ if [[ -z "$(get_container_id)" ]]; then
     --add-host=host.docker.internal:host-gateway \
     "${VOLUMES[@]}" \
     "$IMAGE_NAME" bash -c "sleep infinity" >/dev/null
+fi
+if ((DOCKER_ON)) && ! docker exec "$CONTAINER_NAME" sh -c 'command -v docker' &>/dev/null; then
+  echo "Error: the $IMAGE_NAME image predates -d; rebuild it with -b" >&2
+  exit 1
 fi
 
 # Forward container listening ports to host via socat (for OAuth callbacks etc.)
@@ -2009,6 +2110,12 @@ if [[ ${#MOUNT_DIRS[@]} -gt 0 ]]; then
   SYSTEM_PROMPT+="Host directories mounted at: ${_list%, }."$'\n'
 fi
 
+if ((DOCKER_ON)); then
+  SYSTEM_PROMPT+="Docker is enabled: the host's daemon is reachable through DOCKER_HOST. It runs on the host, so bind-mount sources are host paths; only the project directory has the same path in this container and on the host. The user must approve every docker command, each time, even in bypass mode: run docker directly in a Bash call that does one clear thing, never through scripts, aliases or raw socket access, so the user sees exactly what they approve."$'\n\n'
+else
+  SYSTEM_PROMPT+="Docker is disabled: this container has no access to a docker daemon. Do not install or start one; if a task needs docker, tell the user to restart ${TOOL} with -d."$'\n\n'
+fi
+
 if ((IS_PI)); then
   # --approve trusts the project's .pi/ for this run only, as Claude's accepted trust dialog does
   TOOL_FLAGS=(--approve)
@@ -2032,7 +2139,9 @@ if ((IS_PI)); then
     "${EXEC[@]}" /entrypoint.sh pi -c "${TOOL_FLAGS[@]}"
   fi
 elif ((IS_OC)); then
-  OC_CMD=(env "VIBE_SYSTEM_PROMPT=$SYSTEM_PROMPT" /entrypoint.sh opencode "${TOOL_FLAGS[@]}")
+  OC_CAN_ASK=0
+  [[ "$PERMISSION_MODE" == bypassPermissions ]] || OC_CAN_ASK=1
+  OC_CMD=(env "VIBE_SYSTEM_PROMPT=$SYSTEM_PROMPT" "VIBE_CAN_ASK=$OC_CAN_ASK" /entrypoint.sh opencode "${TOOL_FLAGS[@]}")
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     "${EXEC[@]}" "${OC_CMD[@]}" "${EXTRA_ARGS[@]}"
   else
