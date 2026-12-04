@@ -61,7 +61,8 @@ usage() {
   ((IS_PI)) && a_flag="" home_desc="pi profile P: its own login, settings and rules, kept in
         ~/.vibe/pi-profiles/P instead of ~/.pi/agent"
   ((IS_OC)) && a_flag="
-  -a    Ask as OpenCode's permission rules say instead of auto-approving" \
+  -a    Ask as OpenCode's permission rules say instead of auto-approving
+        (implied by -d and -H)" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
         ~/.vibe/opencode-profiles/P instead of ~/.config/opencode and ~/.local/share/opencode"
   cat <<EOF
@@ -146,6 +147,11 @@ while getopts "abBdDe:gGhHL:pP:Q:q:rS:u:U:x" opt; do
   esac
 done
 shift $((OPTIND - 1))
+
+# -d and -H gate on approval prompts; ocd's default --auto cannot ask
+if ((IS_OC)) && ((DOCKER_ON || HOST_ON)); then
+  PERMISSION_MODE="auto"
+fi
 
 VIBE_HOME="${HOME}/.vibe"
 
