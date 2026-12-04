@@ -321,7 +321,20 @@ if [[ "${VIBE_BROWSER:-}" == "1" ]]; then
   mkdir -p /tmp/browser_queue
 fi
 if [[ "${VIBE_CLIPBOARD:-}" == "1" ]]; then
-  mkdir -p /tmp/clipboard_queue /tmp/clipboard_resp
+  # Linux bridges over a FIFO; only the macOS queue transport needs these dirs.
+  [[ -p /tmp/clipboard_fifo ]] || mkdir -p /tmp/clipboard_queue /tmp/clipboard_resp
+  # Xvfb + clipboardd give ocd an X clipboard served from the host bridge.
+  # The entrypoint re-runs per session, so only start what is not up yet.
+  if ! DISPLAY=:99 python3 -c "from Xlib import display; display.Display()" 2>/dev/null; then
+    rm -f /tmp/.X99-lock
+    Xvfb :99 -nolisten tcp -screen 0 1x1x8 >/dev/null 2>&1 &
+    for _ in $(seq 1 25); do
+      [[ -e /tmp/.X11-unix/X99 ]] && break
+      sleep 0.2
+    done
+  fi
+  DISPLAY=:99 flock -n /tmp/clipboardd.lock "$HOME/.local/bin/clipboardd" >>/tmp/clipboardd.log 2>&1 &
+  export DISPLAY=:99
 fi
 
 if [[ -p /tmp/browser_fifo ]] || [[ -d /tmp/browser_queue ]]; then
@@ -422,6 +435,184 @@ done
 exit 1
 '
 
+# Owns the X11 clipboard selections on the container-local Xvfb and serves
+# them through the wl-paste wrapper, which rides the host clipboard bridge.
+CLIPBOARDD='#!/usr/bin/env python3
+# Cache-backed X clipboard owner: the X loop never blocks on the host bridge,
+# so the 1000ms read deadline is met regardless of bridge latency.
+import os
+import subprocess
+import threading
+import time
+
+from Xlib import X, display
+from Xlib.protocol import event, request
+
+DISPLAY = os.environ.get("DISPLAY") or ":99"
+POLL_INTERVAL = 0.3
+FETCH_TIMEOUT = 2.5
+SWEEP_AGE = 120
+TEXT_TARGETS = {"UTF8_STRING", "STRING", "TEXT", "COMPOUND_TEXT", "text/plain"}
+_TRACE = bool(os.environ.get("CLIPBOARDD_TRACE"))
+
+d = display.Display(DISPLAY)
+pd = d.display  # protocol-level display, what raw requests need
+
+# Rebound atomically by the refresher thread; the X loop only reads it.
+_cache = {}
+
+
+def _trace(msg):
+    if not _TRACE:
+        return
+    with open("/tmp/clipboardd.trace", "a") as f:
+        f.write(f"{time.time():.3f} {msg}\n")
+
+
+def _fetch(*args):
+    try:
+        r = subprocess.run(("wl-paste",) + args, capture_output=True,
+                           timeout=FETCH_TIMEOUT)
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _list_types():
+    out = _fetch("--list-types")
+    if out is None:
+        return []
+    return [t for t in out.decode("utf-8", "replace").split() if t]
+
+
+def _build_cache():
+    new = {}
+    types = _list_types()
+    if types:
+        new["__types__"] = types
+    img = _fetch("-o", "-t", "image/png")
+    if img:
+        new["image/png"] = img
+    txt = _fetch("-o", "-t", "text/plain")
+    if txt:
+        new["text/plain"] = txt
+    return new
+
+
+def _sweep():
+    now = time.time()
+    try:
+        names = os.listdir("/tmp/clipboard_resp")
+    except OSError:
+        return
+    for name in names:
+        p = os.path.join("/tmp/clipboard_resp", name)
+        try:
+            if now - os.path.getmtime(p) > SWEEP_AGE:
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def _refresher():
+    global _cache
+    n = 0
+    while True:
+        fresh = _build_cache()
+        # Retain last-good values so a transient bridge failure serves stale
+        # data instead of empty.
+        if fresh.get("__types__") is None and _cache.get("__types__"):
+            fresh["__types__"] = _cache["__types__"]
+        for k in ("image/png", "text/plain"):
+            if k not in fresh and k in _cache:
+                fresh[k] = _cache[k]
+        _cache = fresh
+        if n % 200 == 0:
+            _sweep()
+        n += 1
+        _trace("refresh " + " ".join(
+            f"{k}:{len(v)}b" if isinstance(v, bytes) else f"{k}:[{len(v)}]"
+            for k, v in fresh.items()))
+        time.sleep(POLL_INTERVAL)
+
+
+def mime_of(atom):
+    try:
+        name = d.get_atom_name(atom)
+    except Exception:
+        name = ""
+    if name in TEXT_TARGETS:
+        return "text/plain"
+    return name
+
+
+root = d.screen().root
+win = root.create_window(0, 0, 1, 1, 0, d.screen().root_depth)
+
+
+def own():
+    for sel in ("CLIPBOARD", "PRIMARY"):
+        request.SetSelectionOwner(pd, window=win.id,
+                                  selection=d.intern_atom(sel), time=X.CurrentTime)
+    d.flush()
+
+
+def rid(w):
+    return w.id if hasattr(w, "id") else w
+
+
+def notify(requestor, ev, prop):
+    d.send_event(requestor, event.SelectionNotify(
+        time=ev.time, requestor=rid(ev.requestor), selection=rid(ev.selection),
+        target=rid(ev.target), property=rid(prop)))
+    d.flush()
+
+
+def serve_targets(requestor, ev):
+    types = _cache.get("__types__") or ["text/plain"]
+    atoms = [d.intern_atom(t) for t in types]
+    if ev.property:
+        requestor.change_property(ev.property, d.intern_atom("ATOM"), 32, atoms)
+    notify(requestor, ev, ev.property or 0)
+
+
+def handle(ev):
+    requestor = d.create_resource_object("window", rid(ev.requestor))
+    name = mime_of(ev.target)
+    if not name or name == "TARGETS":
+        serve_targets(requestor, ev)
+        return
+    data = _cache.get(name)
+    if not data and name.startswith("image/"):
+        data = _cache.get("image/png")
+    if not data:
+        notify(requestor, ev, 0)
+        return
+    if ev.property:
+        requestor.change_property(ev.property, ev.target, 8, data)
+    notify(requestor, ev, ev.property or 0)
+
+
+own()
+threading.Thread(target=_refresher, daemon=True).start()
+
+while True:
+    try:
+        ev = d.next_event()
+    except Exception:
+        break
+    if ev.type != X.SelectionRequest:
+        continue
+    try:
+        handle(ev)
+    except Exception:
+        # A failed conversion must still be answered, or the client hangs.
+        try:
+            notify(ev.requestor, ev, 0)
+        except Exception:
+            pass
+'
+
 # Output and exit status share one stream: the handler ends it with NUL + status
 HOST_EXEC='#!/usr/bin/env python3
 import json, os, socket, sys
@@ -455,6 +646,7 @@ RUN apt-get update -y \
   && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends \
     curl build-essential git sudo openssh-client gnupg python3 python3-dev iproute2 socat \
+    libxcb1 xvfb python3-xlib \
   && rm -rf /var/lib/apt/lists/*
 
 # pi needs a newer Node than Debian ships
@@ -532,6 +724,13 @@ RUN printf '%s\n' "$CLIPBOARD_WRAPPER" > /home/$USER/.local/bin/xclip \
   && ln -s xclip /home/$USER/.local/bin/xsel \
   && ln -s xclip /home/$USER/.local/bin/wl-paste
 
+# Xvfb refuses to create this itself as non-root.
+RUN sudo mkdir -p /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix
+
+ARG CLIPBOARDD
+RUN printf '%s\n' "$CLIPBOARDD" > /home/$USER/.local/bin/clipboardd \
+  && chmod +x /home/$USER/.local/bin/clipboardd
+
 ARG HOST_EXEC
 RUN printf '%s\n' "$HOST_EXEC" > /home/$USER/.local/bin/host-exec \
   && chmod +x /home/$USER/.local/bin/host-exec
@@ -552,6 +751,7 @@ build_image() {
     --build-arg "ENTRYPOINT=$ENTRYPOINT_SCRIPT" \
     --build-arg "BROWSER_WRAPPER=$BROWSER_WRAPPER" \
     --build-arg "CLIPBOARD_WRAPPER=$CLIPBOARD_WRAPPER" \
+    --build-arg "CLIPBOARDD=$CLIPBOARDD" \
     --build-arg "HOST_EXEC=$HOST_EXEC" \
     "$@" - <<< "$DOCKERFILE"
 }
@@ -1890,7 +2090,11 @@ ENVS=(
 [[ -n "$GPG_RELAY_PORT" ]] && ENVS+=(-e "GPG_RELAY_PORT=${GPG_RELAY_PORT}")
 if ((IS_MACOS)); then
   [[ -n "$OPEN_CMD" ]] && ENVS+=(-e "VIBE_BROWSER=1")
-  [[ -n "$CLIP_CMD" ]] && ENVS+=(-e "VIBE_CLIPBOARD=1")
+fi
+# The entrypoint starts Xvfb :99 + clipboardd, which the exec'd agent needs
+# on DISPLAY to reach the bridged X clipboard.
+if [[ -n "$CLIP_CMD" ]]; then
+  ENVS+=(-e "VIBE_CLIPBOARD=1" -e "DISPLAY=:99")
 fi
 
 # The container outlives the session, so reuse it when it still fits. Mounts and
@@ -2114,12 +2318,14 @@ else
 
   if [[ -n "$CLIP_CMD" ]]; then
     (
-      while [[ -p "$CLIPBOARD_FIFO" ]]; do
-        if line=$(cat "$CLIPBOARD_FIFO" 2>/dev/null) && [[ -n "$line" ]]; then
-          id="${line%% *}"
-          req="${line#* }"
-          read_host_clipboard "$req" "${CLIPBOARD_RESP_DIR}/${id}"
-        fi
+      # Read-write open keeps our own writer side alive, so reads block per line
+      # instead of seeing EOF between requests.
+      exec 3<>"$CLIPBOARD_FIFO"
+      while IFS= read -r line <&3; do
+        [[ -n "$line" ]] || continue
+        id="${line%% *}"
+        req="${line#* }"
+        read_host_clipboard "$req" "${CLIPBOARD_RESP_DIR}/${id}"
       done
     ) &
     CLIPBOARD_WATCHER_PID=$!
