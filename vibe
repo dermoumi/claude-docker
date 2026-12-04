@@ -195,18 +195,20 @@ write_project_profile() {
 # rules and plugins in its config dir, login and sessions in its data dir.
 set_profile_paths() {
   if ((IS_PI)); then
+    DEFAULT_HOME="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
     if [[ -n "$PROFILE" ]]; then
       AGENT_HOME="${VIBE_HOME}/pi-profiles/${PROFILE}/agent"
     else
-      AGENT_HOME="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
+      AGENT_HOME="$DEFAULT_HOME"
     fi
     AGENT_MOUNT=/home/dev/.pi/agent
   elif ((IS_OC)); then
+    DEFAULT_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
     if [[ -n "$PROFILE" ]]; then
       AGENT_HOME="${VIBE_HOME}/opencode-profiles/${PROFILE}/config"
       OC_DATA="${VIBE_HOME}/opencode-profiles/${PROFILE}/data"
     else
-      AGENT_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
+      AGENT_HOME="$DEFAULT_HOME"
       OC_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}/opencode"
     fi
     AGENT_MOUNT=/home/dev/.config/opencode
@@ -216,12 +218,25 @@ set_profile_paths() {
     CLAUDE_JSON="${VIBE_HOME}/profiles/${PROFILE}/claude.json"
     CLAUDE_STATE="${VIBE_HOME}/profiles/${PROFILE}/state"
     AGENT_MOUNT=/home/dev/.claude
+    DEFAULT_HOME="${HOME}/.claude"
   else
     AGENT_HOME="${HOME}/.claude"
     CLAUDE_JSON="${HOME}/.claude.json"
     CLAUDE_STATE="${HOME}/.local/state/claude"
     AGENT_MOUNT=/home/dev/.claude
+    DEFAULT_HOME="$AGENT_HOME"
   fi
+  # Profiles keep their own login and settings but share the default skills
+  SKILLS_VOL=()
+  if [[ -n "$PROFILE" ]]; then
+    SKILLS_VOL=(-v "${DEFAULT_HOME}/skills:${AGENT_MOUNT}/skills")
+  fi
+}
+
+# Both ends of the skills mount must exist, or docker creates them root-owned
+make_agent_home() {
+  mkdir -p "$AGENT_HOME"
+  [[ -z "$PROFILE" ]] || mkdir -p "$AGENT_HOME/skills" "$DEFAULT_HOME/skills"
 }
 
 # Image build definitions, hoisted so an isolated query (-Q) can build the
@@ -552,20 +567,20 @@ if ((ISOLATED)); then
   write_project_profile "$_profile_file"
   read_project_profile "$_profile_file"
   set_profile_paths
-  mkdir -p "$AGENT_HOME"
+  make_agent_home
   if ((IS_PI)); then
-    exec docker run --rm "${EXTRA_ENVS[@]}" \
+    exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" \
       "$IMAGE_NAME" pi -p --approve --no-session "$QUERY_PROMPT" < /dev/null
   fi
   if ((IS_OC)); then
     mkdir -p "$OC_DATA"
-    exec docker run --rm "${EXTRA_ENVS[@]}" \
+    exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" -v "${OC_DATA}:${OC_DATA_MOUNT}" \
       "$IMAGE_NAME" opencode run --standalone --auto --archived "$QUERY_PROMPT" < /dev/null
   fi
   [[ -f "$CLAUDE_JSON" ]] || echo '{}' > "$CLAUDE_JSON"
-  exec docker run --rm "${EXTRA_ENVS[@]}" \
+  exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
     -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
     -v "${AGENT_HOME}:${AGENT_MOUNT}" \
     "$IMAGE_NAME" claude -p "$QUERY_PROMPT" --dangerously-skip-permissions < /dev/null
@@ -754,7 +769,7 @@ set_profile_paths
 # Rules, hooks and settings live in the agent home so vibe leaves no footprint
 # in the project (a third-party repo may ship its own .claude/). Whichever home
 # the profile picked, the container always sees it at AGENT_MOUNT.
-mkdir -p "$AGENT_HOME"
+make_agent_home
 
 # Inject/update a managed section in the agent's global instructions file
 # Usage: inject_section "## Heading" "content"
@@ -1786,6 +1801,7 @@ else
   )
 fi
 VOLUMES+=(
+  "${SKILLS_VOL[@]}"
   -v "$VIBE_DIR:$VIBE_MOUNT"
   -v "$GRAPHIFY_DIR:$GRAPHIFY_MOUNT"
 )
