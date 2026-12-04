@@ -48,6 +48,7 @@ SHARED_DIRS=()
 LOCAL_DIRS=()
 PERMISSION_MODE="bypassPermissions"
 DOCKER_ON=0
+HOST_ON=0
 REMOVE_ON_EXIT=0
 PROFILE=""
 PROFILE_PERSIST=0
@@ -77,6 +78,8 @@ Flags:${a_flag}
   -g    Force $PROJ/.gitignore on (add '*' entry)
   -G    Force $PROJ/.gitignore off (remove '*' entry)
   -h    Show this help message
+  -H    Let the agent run commands on the host with host-exec. Each call asks
+        in the agent and again in a tmux popup on the host (needs tmux)
   -L D  Keep D local to the worktree although it sits inside $PROJ or a -S
         directory, e.g. -L $PROJ/skills (repeatable). In $PROJ/.vibe-shared
         write it as !D. Removing the worktree removes its copy
@@ -115,7 +118,7 @@ add_mount() {
 }
 
 # Parse flags
-while getopts "abBdDe:gGhL:pP:Q:q:rS:u:U:x" opt; do
+while getopts "abBdDe:gGhHL:pP:Q:q:rS:u:U:x" opt; do
   case $opt in
     a) ((IS_PI)) && { echo "Error: -a has no pi equivalent; pi never asks before tool calls" >&2; exit 1; }
        PERMISSION_MODE="auto";;
@@ -127,6 +130,7 @@ while getopts "abBdDe:gGhL:pP:Q:q:rS:u:U:x" opt; do
     g) GITIGNORE_ON=1;;
     G) GITIGNORE_OFF=1;;
     h) usage;;
+    H) HOST_ON=1;;
     L) LOCAL_DIRS+=("$OPTARG");;
     p) add_mount ..;;
     P) add_mount "$OPTARG";;
@@ -403,6 +407,32 @@ done
 exit 1
 '
 
+# Output and exit status share one stream: the handler ends it with NUL + status
+HOST_EXEC='#!/usr/bin/env python3
+import json, os, socket, sys
+SOCK = "/tmp/agent-relay/host.sock"
+if len(sys.argv) < 2:
+    sys.exit("usage: host-exec COMMAND...")
+if not os.path.exists(SOCK):
+    sys.exit("host-exec: disabled; the user must restart vibe with -H")
+s = socket.socket(socket.AF_UNIX)
+s.connect(SOCK)
+s.sendall(json.dumps({"cwd": os.getcwd(), "cmd": " ".join(sys.argv[1:])}).encode() + b"\n")
+s.shutdown(socket.SHUT_WR)
+out, held = sys.stdout.buffer, b""
+while chunk := s.recv(65536):
+    held += chunk
+    out.write(held[:-8])
+    out.flush()
+    held = held[-8:]
+i = held.rfind(b"\0")
+if i < 0:
+    out.write(held)
+    sys.exit("host-exec: connection lost")
+out.write(held[:i])
+sys.exit(int(held[i + 1:] or 1))
+'
+
 read -r -d '' DOCKERFILE <<'DOCKERFILE_EOF' || true
 FROM debian:latest
 
@@ -487,6 +517,10 @@ RUN printf '%s\n' "$CLIPBOARD_WRAPPER" > /home/$USER/.local/bin/xclip \
   && ln -s xclip /home/$USER/.local/bin/xsel \
   && ln -s xclip /home/$USER/.local/bin/wl-paste
 
+ARG HOST_EXEC
+RUN printf '%s\n' "$HOST_EXEC" > /home/$USER/.local/bin/host-exec \
+  && chmod +x /home/$USER/.local/bin/host-exec
+
 ARG ENTRYPOINT
 RUN printf '%s\n' "$ENTRYPOINT" | sudo tee /entrypoint.sh > /dev/null \
   && sudo chmod +x /entrypoint.sh
@@ -503,6 +537,7 @@ build_image() {
     --build-arg "ENTRYPOINT=$ENTRYPOINT_SCRIPT" \
     --build-arg "BROWSER_WRAPPER=$BROWSER_WRAPPER" \
     --build-arg "CLIPBOARD_WRAPPER=$CLIPBOARD_WRAPPER" \
+    --build-arg "HOST_EXEC=$HOST_EXEC" \
     "$@" - <<< "$DOCKERFILE"
 }
 
@@ -907,13 +942,17 @@ try:
 except Exception:
     sys.exit(0)
 cmd = (data.get("tool_input") or {}).get("command") or ""
-GATED = {"docker", "docker-compose", "podman", "nerdctl"}
+DOCKER = {"docker", "docker-compose", "podman", "nerdctl"}
 words = {os.path.basename(w) for w in re.split(r"[\s;&|()<>`'\"=]+", cmd)}
-if words & GATED or re.search(r"docker\.sock|DOCKER_HOST", cmd):
+reason = None
+if "host-exec" in words or "host.sock" in cmd:
+    reason = "vibe: host-exec runs this on the host itself. Approve each call."
+elif words & DOCKER or re.search(r"docker\.sock|DOCKER_HOST", cmd):
+    reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
+if reason:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "ask",
-        "permissionDecisionReason": "vibe: docker drives the host's daemon, "
-                                    "which is root on the host. Approve each call."}}))
+        "permissionDecisionReason": reason}}))
 sys.exit(0)
 PY
 
@@ -1327,6 +1366,59 @@ fi
 
 export DOCKER_CONTEXT=default
 
+# Runs per host-exec call with the socket as stdio. The popup gets its data
+# from files, never via the tmux command line the user's shell would re-parse.
+read -r -d '' HOST_HANDLER <<'PY' || true
+import json, os, subprocess, sys, tempfile
+out = sys.stdout.buffer
+def finish(msg, code):
+    out.write(msg.encode() + b"\0" + str(code).encode())
+    out.flush()
+    sys.exit(0)
+try:
+    req = json.loads(sys.stdin.buffer.readline())
+    cmd, cwd = str(req["cmd"]), os.path.realpath(str(req.get("cwd") or ""))
+except Exception:
+    finish("host-exec: bad request\n", 2)
+root = os.environ["VIBE_HOST_ROOT"]
+if not (cwd == root or cwd.startswith(root + "/")) or not os.path.isdir(cwd):
+    cwd = os.environ["VIBE_HOST_WORKDIR"]
+# cat -v so escape sequences cannot disguise the command; anything that does
+# not fit is refused, or its start could scroll out of view.
+POPUP = r"""cd "$(dirname "$0")"
+view() { printf 'Directory: %s\n\n' "$(cat cwd)"; cat -v cmd; echo; }
+read -r rows cols < <(stty size)
+if (( $(view | fold -w "$cols" | wc -l) + 2 > rows )); then echo long > ans; exit; fi
+view
+printf '\nRun this on the host? [y/N] '
+read -r -t 120 a && [[ $a == y ]] && echo y > ans
+exit 0
+"""
+with tempfile.TemporaryDirectory(prefix="vibe-host-exec-") as tmp:
+    for name, text in (("cwd", cwd), ("cmd", cmd), ("popup.sh", POPUP)):
+        with open(os.path.join(tmp, name), "w") as f:
+            f.write(text)
+    r = subprocess.run(["tmux", "display-popup", "-t", os.environ["TMUX_PANE"], "-E",
+                        "-w", "80%", "-h", "80%",
+                        "-T", f" host-exec from {os.environ['VIBE_HOST_TITLE']} ",
+                        "bash " + os.path.join(tmp, "popup.sh")],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        with open(os.path.join(tmp, "ans")) as f:
+            ans = f.read().strip()
+    except OSError:
+        ans = ""
+if ans == "long":
+    finish("host-exec: too long to show in full on the host; split it into shorter calls\n", 126)
+if ans != "y":
+    if r.returncode:
+        finish(f"host-exec: could not ask on the host: {r.stderr.strip()}\n", 126)
+    finish("host-exec: the user declined this command on the host\n", 126)
+rc = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL,
+                    stdout=sys.stdout.fileno(), stderr=subprocess.STDOUT).returncode
+finish("", rc)
+PY
+
 # Relayed like the agent sockets below, so a daemon restart, which recreates
 # the socket, does not leave the container holding a dead one.
 DOCKER_SOCK=""
@@ -1341,6 +1433,15 @@ if ((DOCKER_ON)); then
     exit 1
   fi
   DOCKER_SOCK="${DOCKER_SOCK#unix://}"
+fi
+
+if ((HOST_ON)); then
+  _tmux_v="$(tmux -V 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)"
+  if ((IS_MACOS)) || ! command -v socat &>/dev/null || [[ -z "${TMUX_PANE:-}" ]] \
+    || ! printf '3.3\n%s\n' "$_tmux_v" | sort -CV; then
+    echo "Error: -H needs Linux, socat, and running inside tmux 3.3 or newer" >&2
+    exit 1
+  fi
 fi
 
 get_container_id() {
@@ -1485,6 +1586,21 @@ if command -v socat &>/dev/null; then
       start_relay docker "$DOCKER_SOCK"
     else
       rm -f "${AGENT_RELAY_DIR}/docker.sock" "${AGENT_RELAY_DIR}/docker.target"
+    fi
+    # The handler lives where the container cannot reach, so the agent cannot
+    # rewrite what runs once the user approves.
+    if ((HOST_ON)); then
+      if relay_needed "${AGENT_RELAY_DIR}/host.sock"; then
+        HOST_HANDLER_FILE="$VIBE_HOME/host-exec.py"
+        (umask 077; mkdir -p "$VIBE_HOME"; printf '%s\n' "$HOST_HANDLER" > "$HOST_HANDLER_FILE")
+        VIBE_HOST_ROOT="$TARGET_DIR" VIBE_HOST_WORKDIR="${WORKTREE:-$TARGET_DIR}" \
+          VIBE_HOST_TITLE="$WINDOW_TITLE" \
+          socat "UNIX-LISTEN:${AGENT_RELAY_DIR}/host.sock,fork,mode=600" \
+          "EXEC:python3 -I ${HOST_HANDLER_FILE}" 2>/dev/null &
+        echo "$! host-exec" >> "$SOCAT_PIDFILE"
+      fi
+    else
+      rm -f "${AGENT_RELAY_DIR}/host.sock"
     fi
   fi
 fi
@@ -1685,7 +1801,9 @@ if ! ((IS_MACOS)); then
   if [[ -n "$AGENT_RELAY_DIR" ]]; then
     # Preferred path: the socat relay dir survives agent churn across reconnects,
     # and is mounted whether or not a socket is being relayed right now.
-    VOLUMES+=(-v "$AGENT_RELAY_DIR:/tmp/agent-relay")
+    # Read-only: the host socats follow the *.target links in there, so a
+    # writable dir would let the agent aim them at any host socket.
+    VOLUMES+=(-v "$AGENT_RELAY_DIR:/tmp/agent-relay:ro")
   else
     # Fall back to bind-mounting the sockets directly (socat unavailable).
     add_host_mount "${SSH_AUTH_SOCK:-}" /tmp/ssh_auth_sock
@@ -1782,6 +1900,10 @@ if [[ -z "$(get_container_id)" ]]; then
 fi
 if ((DOCKER_ON)) && ! docker exec "$CONTAINER_NAME" sh -c 'command -v docker' &>/dev/null; then
   echo "Error: the $IMAGE_NAME image predates -d; rebuild it with -b" >&2
+  exit 1
+fi
+if ((HOST_ON)) && ! docker exec "$CONTAINER_NAME" sh -c 'command -v host-exec' &>/dev/null; then
+  echo "Error: the $IMAGE_NAME image predates -H; rebuild it with -b" >&2
   exit 1
 fi
 
@@ -2114,6 +2236,12 @@ if ((DOCKER_ON)); then
   SYSTEM_PROMPT+="Docker is enabled: the host's daemon is reachable through DOCKER_HOST. It runs on the host, so bind-mount sources are host paths; only the project directory has the same path in this container and on the host. The user must approve every docker command, each time, even in bypass mode: run docker directly in a Bash call that does one clear thing, never through scripts, aliases or raw socket access, so the user sees exactly what they approve."$'\n\n'
 else
   SYSTEM_PROMPT+="Docker is disabled: this container has no access to a docker daemon. Do not install or start one; if a task needs docker, tell the user to restart ${TOOL} with -d."$'\n\n'
+fi
+
+if ((HOST_ON)); then
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec COMMAND...' runs COMMAND with bash on the host, outside this container, and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root; stdin is closed. Each call needs the user's approval twice, in your permission prompt and again in a popup on the host, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
+else
+  SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
 
 if ((IS_PI)); then
