@@ -71,7 +71,7 @@ Flags:${a_flag}
   -b    Build the container image before starting
   -B    Build with no cache (implies -b)
   -d    Give the agent the host's docker daemon. Every docker command asks
-        for approval, even in bypass mode
+        for approval, even in bypass mode, except in query mode
   -D    Debug mode (shell into the container)
   -e E  Set an env var in the container, docker style: -e NAME=VALUE sets it,
         -e NAME forwards the host's value (repeatable)
@@ -79,7 +79,7 @@ Flags:${a_flag}
   -G    Force $PROJ/.gitignore off (remove '*' entry)
   -h    Show this help message
   -H    Let the agent run commands on the host with host-exec. Each call asks
-        in the agent and again in a tmux popup on the host (needs tmux)
+        for approval in the agent
   -L D  Keep D local to the worktree although it sits inside $PROJ or a -S
         directory, e.g. -L $PROJ/skills (repeatable). In $PROJ/.vibe-shared
         write it as !D. Removing the worktree removes its copy
@@ -87,7 +87,8 @@ Flags:${a_flag}
   -P S  Mount host directory S read-only at /mount/<basename> (repeatable).
         -P S:T mounts it at T (absolute, or relative to /mount); append :rw
         to make it writable, as in -P S:rw or -P S:T:rw
-  -q P  Query one-off: run prompt P non-interactively, print result to stdout
+  -q P  Query one-off: run prompt P non-interactively, print result to stdout.
+        No approval prompts: docker and host-exec run unapproved
   -Q P  Like -q but isolated: only login credentials mounted, no sockets, and a
         throwaway container so it can run alongside an existing one
   -r    Remove the container on exit instead of keeping it for reuse
@@ -769,18 +770,18 @@ if ((ISOLATED)); then
   set_profile_paths
   make_agent_home
   if ((IS_PI)); then
-    exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
+    exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" \
       "$IMAGE_NAME" pi -p --approve --no-session "$QUERY_PROMPT" < /dev/null
   fi
   if ((IS_OC)); then
     mkdir -p "$OC_DATA"
-    exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
+    exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" -v "${OC_DATA}:${OC_DATA_MOUNT}" \
       "$IMAGE_NAME" opencode run --standalone --auto --archived "$QUERY_PROMPT" < /dev/null
   fi
   [[ -f "$CLAUDE_JSON" ]] || echo '{}' > "$CLAUDE_JSON"
-  exec docker run --rm "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
+  exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
     -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
     -v "${AGENT_HOME}:${AGENT_MOUNT}" \
     "$IMAGE_NAME" claude -p "$QUERY_PROMPT" --dangerously-skip-permissions < /dev/null
@@ -1151,6 +1152,9 @@ PY
 cat > "$HOOKS_DIR/gate.py" <<'PY'
 import sys, json, re, os
 if not os.environ.get("VIBE_AGENT"):
+    sys.exit(0)
+# A query run has no UI to ask in; passing -q/-Q is the user's opt-in
+if os.environ.get("VIBE_QUERY"):
     sys.exit(0)
 try:
     data = json.load(sys.stdin)
@@ -1581,10 +1585,9 @@ fi
 
 export DOCKER_CONTEXT=default
 
-# Runs per host-exec call with the socket as stdio. The popup gets its data
-# from files, never via the tmux command line the user's shell would re-parse.
+# Runs per host-exec call with the socket as stdio.
 read -r -d '' HOST_HANDLER <<'PY' || true
-import json, os, subprocess, sys, tempfile
+import json, os, subprocess, sys
 out = sys.stdout.buffer
 def finish(msg, code):
     out.write(msg.encode() + b"\0" + str(code).encode())
@@ -1598,37 +1601,6 @@ except Exception:
 root = os.environ["VIBE_HOST_ROOT"]
 if not (cwd == root or cwd.startswith(root + "/")) or not os.path.isdir(cwd):
     cwd = os.environ["VIBE_HOST_WORKDIR"]
-# cat -v so escape sequences cannot disguise the command; anything that does
-# not fit is refused, or its start could scroll out of view.
-POPUP = r"""cd "$(dirname "$0")"
-view() { printf 'Directory: %s\n\n' "$(cat cwd)"; cat -v cmd; echo; }
-read -r rows cols < <(stty size)
-if (( $(view | fold -w "$cols" | wc -l) + 2 > rows )); then echo long > ans; exit; fi
-view
-printf '\nRun this on the host? [y/N] '
-read -r -t 120 a && [[ $a == y ]] && echo y > ans
-exit 0
-"""
-with tempfile.TemporaryDirectory(prefix="vibe-host-exec-") as tmp:
-    for name, text in (("cwd", cwd), ("cmd", cmd), ("popup.sh", POPUP)):
-        with open(os.path.join(tmp, name), "w") as f:
-            f.write(text)
-    r = subprocess.run(["tmux", "display-popup", "-t", os.environ["TMUX_PANE"], "-E",
-                        "-w", "80%", "-h", "80%",
-                        "-T", f" host-exec from {os.environ['VIBE_HOST_TITLE']} ",
-                        "bash " + os.path.join(tmp, "popup.sh")],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    try:
-        with open(os.path.join(tmp, "ans")) as f:
-            ans = f.read().strip()
-    except OSError:
-        ans = ""
-if ans == "long":
-    finish("host-exec: too long to show in full on the host; split it into shorter calls\n", 126)
-if ans != "y":
-    if r.returncode:
-        finish(f"host-exec: could not ask on the host: {r.stderr.strip()}\n", 126)
-    finish("host-exec: the user declined this command on the host\n", 126)
 rc = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL,
                     stdout=sys.stdout.fileno(), stderr=subprocess.STDOUT).returncode
 finish("", rc)
@@ -1651,10 +1623,8 @@ if ((DOCKER_ON)); then
 fi
 
 if ((HOST_ON)); then
-  _tmux_v="$(tmux -V 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)"
-  if ((IS_MACOS)) || ! command -v socat &>/dev/null || [[ -z "${TMUX_PANE:-}" ]] \
-    || ! printf '3.3\n%s\n' "$_tmux_v" | sort -CV; then
-    echo "Error: -H needs Linux, socat, and running inside tmux 3.3 or newer" >&2
+  if ((IS_MACOS)) || ! command -v socat &>/dev/null; then
+    echo "Error: -H needs Linux and socat" >&2
     exit 1
   fi
 fi
@@ -1802,14 +1772,13 @@ if command -v socat &>/dev/null; then
     else
       rm -f "${AGENT_RELAY_DIR}/docker.sock" "${AGENT_RELAY_DIR}/docker.target"
     fi
-    # The handler lives where the container cannot reach, so the agent cannot
-    # rewrite what runs once the user approves.
+    # Lives where the container cannot reach, so the agent cannot rewrite what
+    # runs; rewritten per launch so a stale relay cannot spawn an old handler.
     if ((HOST_ON)); then
+      HOST_HANDLER_FILE="$VIBE_HOME/host-exec.py"
+      (umask 077; mkdir -p "$VIBE_HOME"; printf '%s\n' "$HOST_HANDLER" > "$HOST_HANDLER_FILE")
       if relay_needed "${AGENT_RELAY_DIR}/host.sock"; then
-        HOST_HANDLER_FILE="$VIBE_HOME/host-exec.py"
-        (umask 077; mkdir -p "$VIBE_HOME"; printf '%s\n' "$HOST_HANDLER" > "$HOST_HANDLER_FILE")
         VIBE_HOST_ROOT="$TARGET_DIR" VIBE_HOST_WORKDIR="${WORKTREE:-$TARGET_DIR}" \
-          VIBE_HOST_TITLE="$WINDOW_TITLE" \
           socat "UNIX-LISTEN:${AGENT_RELAY_DIR}/host.sock,fork,mode=600" \
           "EXEC:python3 -I ${HOST_HANDLER_FILE}" 2>/dev/null &
         echo "$! host-exec" >> "$SOCAT_PIDFILE"
@@ -2378,7 +2347,7 @@ trap cleanup EXIT
 # Query mode drops -it so no TTY bytes leak into piped stdout and claude -p
 # doesn't sit waiting on an open stdin.
 if ((QUERY)); then
-  EXEC=(docker exec "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME")
+  EXEC=(docker exec "${ENVS[@]}" -e VIBE_QUERY=1 -w "$WORKDIR" "$CONTAINER_NAME")
 else
   # Detach keys cannot be disabled: an empty value falls back to docker's default
   # Ctrl+P,Ctrl+Q escape, which buffers Ctrl+P. Retarget it at unused bytes instead.
@@ -2463,7 +2432,7 @@ else
 fi
 
 if ((HOST_ON)); then
-  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec COMMAND...' runs COMMAND with bash on the host, outside this container, and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root; stdin is closed. Each call needs the user's approval twice, in your permission prompt and again in a popup on the host, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec COMMAND...' runs COMMAND with bash on the host, outside this container, and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root; stdin is closed. Each call needs the user's approval in your permission prompt, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
 else
   SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
