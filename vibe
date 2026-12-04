@@ -2380,9 +2380,9 @@ trap cleanup EXIT
 if ((QUERY)); then
   EXEC=(docker exec "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME")
 else
-  # Empty detach keys: docker would otherwise buffer Ctrl+P waiting for its
-  # Ctrl+Q detach sequence. The container outlives sessions, so nothing needs detaching.
-  EXEC=(docker exec -it --detach-keys="" "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME")
+  # Detach keys cannot be disabled: an empty value falls back to docker's default
+  # Ctrl+P,Ctrl+Q escape, which buffers Ctrl+P. Retarget it at unused bytes instead.
+  EXEC=(docker exec -it --detach-keys="ctrl-^,ctrl-_" "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME")
 fi
 
 # Shell into the container if in debug mode
