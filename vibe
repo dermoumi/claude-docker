@@ -1155,7 +1155,8 @@ PY
 
 # Errs toward asking: a false positive costs one prompt, a miss hands the agent
 # root on the host. Native host sessions share this settings file and skip it.
-# Docker is matched where it runs, not where it is merely named (grep docker).
+# Docker and host-exec are gated only while their relay socket exists, and
+# matched where they run, not where they are merely named (grep docker).
 cat > "$HOOKS_DIR/gate.py" <<'PY'
 import sys, json, re, os
 if not os.environ.get("VIBE_AGENT"):
@@ -1169,7 +1170,7 @@ except Exception:
     sys.exit(0)
 cmd = (data.get("tool_input") or {}).get("command") or ""
 DOCKER = {"docker", "docker-compose", "podman", "nerdctl"}
-# Runners whose arguments hold a command; for these any docker word counts
+# Runners whose arguments hold a command; for these any gated word counts
 WRAP = {"sudo", "doas", "env", "nice", "nohup", "exec", "command", "builtin",
         "xargs", "timeout", "watch", "stdbuf", "setsid", "unbuffer", "flock",
         "chroot", "nsenter", "script", "parallel", "find", "eval", "su",
@@ -1179,7 +1180,7 @@ KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "time", "!"}
 SOCK_OK = {"ls", "stat", "test", "[", "[[", "file", "grep", "rg", "echo",
            "printf", "readlink", "realpath"}
 
-def docker_reason(cmd):
+def runs(cmd, progs, sock, env=None):
     # Each segment starts a command: split on operators, subshells and
     # substitutions. Quotes are dropped, not parsed, so a quoted ';' starts a
     # segment too: that errs toward asking, as `bash -c "x; docker ps"` needs.
@@ -1187,28 +1188,26 @@ def docker_reason(cmd):
         words = [w.strip("'\"\\") for w in seg.split()]
         words = [w for w in words if w]
         while words and (words[0] in KEYWORDS or re.match(r"\w+=", words[0])):
-            if words[0].startswith("DOCKER_HOST="):
-                return True
             words.pop(0)
+        if env and env + "=" in seg:
+            return True
         if not words:
             continue
         head = os.path.basename(words[0])
         names = {os.path.basename(w) for w in words}
-        if head in DOCKER or (head in WRAP and names & DOCKER):
+        if head in progs or (head in WRAP and names & progs):
             return True
-        if "DOCKER_HOST=" in seg:
-            return True
-        if ("docker.sock" in seg or "agent-relay" in seg) and head not in SOCK_OK:
+        if (sock in seg or "agent-relay" in seg) and head not in SOCK_OK:
             return True
     return False
 
-words = {os.path.basename(w) for w in re.split(r"[\s;&|()<>`'\"=]+", cmd)}
+# Each relay socket is the access itself: a session without -d or -H removes
+# it, and the shared container regains it whenever any session passes the flag.
+RELAY = "/tmp/agent-relay/"
 reason = None
-if "host-exec" in words or "host.sock" in cmd:
+if os.path.exists(RELAY + "host.sock") and runs(cmd, {"host-exec"}, "host.sock"):
     reason = "vibe: host-exec runs this on the host itself. Approve each call."
-# The relay socket is the docker access itself: a session without -d removes
-# it, and the shared container regains it whenever any session passes -d.
-elif os.path.exists("/tmp/agent-relay/docker.sock") and docker_reason(cmd):
+elif os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
 if reason:
     print(json.dumps({"hookSpecificOutput": {
