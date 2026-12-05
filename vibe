@@ -1143,6 +1143,11 @@ while i < len(toks):
         continue
     i += 1
 
+# Claude Code injects session links even with attribution disabled in settings
+if blocked_commit and re.search(r"Claude-Session:|claude\.ai/code/session_|Co-Authored-By:\s*Claude", cmd, re.I):
+    sys.stderr.write("vibe: commit blocked: remove the attribution line (Claude-Session, "
+                     "session link or Co-Authored-By) from the message and retry.")
+    sys.exit(2)
 if blocked_commit and not os.path.exists(SENT):
     # Approval is turn-scoped: prompt_gate clears the sentinel on the next
     # user message, so one "commit" request authorizes every commit this turn.
