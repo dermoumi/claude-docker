@@ -1078,6 +1078,7 @@ mkdir -p "$HOOKS_DIR"
 # can write it too, as it can the hooks: this saves prompts, it is not a wall.
 cat > "$HOOKS_DIR/host_allow.py" <<'PY'
 import os, shlex
+from fnmatch import fnmatchcase
 DIR = "/home/dev/.vibe-allow"
 FILE = os.path.join(DIR, "host-exec")
 # Prefixes that would allow any command at all
@@ -1111,8 +1112,16 @@ def argv_of(cmd):
         return None
     return words[1:]
 
+# "PROG WORD..." allows calls whose leading words match, wildcards allowed.
+# "!PROG PATTERN..." refuses any call to PROG with an argument matching one.
 def allowed(argv):
-    return any(argv[:len(p)] == p for p in load())
+    rules = load()
+    for r in rules:
+        if r[0] == "!" + argv[0] and any(
+                fnmatchcase(a.lower(), p.lower()) for a in argv[1:] for p in r[1:]):
+            return False
+    return any(len(argv) >= len(r) and r[0] == argv[0] and
+               all(fnmatchcase(a, p) for a, p in zip(argv[1:], r[1:])) for r in rules)
 
 def suggestions(argv):
     if os.path.basename(argv[0]) in REFUSED:
