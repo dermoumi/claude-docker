@@ -220,6 +220,11 @@ set_profile_paths() {
     fi
     AGENT_MOUNT=/home/dev/.config/opencode
     OC_DATA_MOUNT=/home/dev/.local/share/opencode
+    # opencode's claude-agent provider runs the container's claude CLI against
+    # the host's login, so profiles keep sharing the host claude home.
+    CLAUDE_HOME="${HOME}/.claude"
+    CLAUDE_JSON="${HOME}/.claude.json"
+    CLAUDE_MOUNT=/home/dev/.claude
   elif [[ -n "$PROFILE" ]]; then
     AGENT_HOME="${VIBE_HOME}/profiles/${PROFILE}/claude"
     CLAUDE_JSON="${VIBE_HOME}/profiles/${PROFILE}/claude.json"
@@ -313,7 +318,7 @@ if [[ -d /tmp/host_gh_config ]]; then
   ln -sfn /tmp/host_gh_config "$HOME/.config/gh"
 fi
 
-if [[ "${VIBE_AGENT:-claude}" != claude ]]; then
+if [[ "${VIBE_AGENT:-claude}" == pi ]]; then
   :
 elif [[ -f /tmp/host_claude_json ]]; then
   ln -sf /tmp/host_claude_json "$HOME/.claude.json"
@@ -348,7 +353,7 @@ if [[ -p /tmp/browser_fifo ]] || [[ -d /tmp/browser_queue ]]; then
   export BROWSER="xdg-open"
 fi
 
-[[ "${VIBE_AGENT:-claude}" == claude ]] && node -e "
+[[ "${VIBE_AGENT:-claude}" != pi ]] && node -e "
   var fs = require('"'"'fs'"'"'), f = process.env.HOME + '"'"'/.claude.json'"'"';
   var d = JSON.parse(fs.readFileSync(f, '"'"'utf8'"'"'));
   var p = d.projects = d.projects || {}, dir = process.cwd();
@@ -712,12 +717,14 @@ RUN mkdir -p \
   /home/$USER/.config/opencode \
   /home/$USER/.local/share/opencode
 
-# The OpenCode installer only knows ~/.opencode/bin
+# The OpenCode installer only knows ~/.opencode/bin. The opencode image also
+# carries the claude CLI: its claude-agent provider runs the installed claude.
 RUN if [ "$AGENT" = pi ]; then \
       npm install -g --prefix /home/$USER/.local --ignore-scripts @earendil-works/pi-coding-agent; \
     elif [ "$AGENT" = opencode ]; then \
       curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path \
-      && ln -s /home/$USER/.opencode/bin/opencode /home/$USER/.local/bin/opencode; \
+      && ln -s /home/$USER/.opencode/bin/opencode /home/$USER/.local/bin/opencode \
+      && curl -fsSL https://claude.ai/install.sh | bash; \
     else \
       curl -fsSL https://claude.ai/install.sh | bash; \
     fi \
@@ -789,8 +796,12 @@ if ((ISOLATED)); then
   fi
   if ((IS_OC)); then
     mkdir -p "$OC_DATA"
+    OC_EXTRA=()
+    [[ -d "$CLAUDE_HOME" ]] && OC_EXTRA+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
+    [[ -f "$CLAUDE_JSON" ]] && OC_EXTRA+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
     exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" -v "${OC_DATA}:${OC_DATA_MOUNT}" \
+      "${OC_EXTRA[@]}" \
       "$IMAGE_NAME" opencode run --standalone --auto --archived "$QUERY_PROMPT" < /dev/null
   fi
   [[ -f "$CLAUDE_JSON" ]] || echo '{}' > "$CLAUDE_JSON"
@@ -2121,6 +2132,8 @@ elif ((IS_OC)); then
     -v "${AGENT_HOME}:${AGENT_MOUNT}"
     -v "${OC_DATA}:${OC_DATA_MOUNT}"
   )
+  [[ -d "$CLAUDE_HOME" ]] && VOLUMES+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
+  [[ -f "$CLAUDE_JSON" ]] && VOLUMES+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
 else
   VOLUMES+=(
     -v "${CLAUDE_JSON}:/tmp/host_claude_json"
