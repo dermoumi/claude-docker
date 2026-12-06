@@ -1074,8 +1074,57 @@ fi
 HOOKS_DIR="$AGENT_HOME/vibe-hooks"
 mkdir -p "$HOOKS_DIR"
 
+# The user's host-exec allowlist, kept on the host in ~/.vibe/allow. The agent
+# can write it too, as it can the hooks: this saves prompts, it is not a wall.
+cat > "$HOOKS_DIR/host_allow.py" <<'PY'
+import os, shlex
+DIR = "/home/dev/.vibe-allow"
+FILE = os.path.join(DIR, "host-exec")
+# Prefixes that would allow any command at all
+REFUSED = {"sudo", "doas", "env", "nice", "nohup", "exec", "command", "builtin",
+           "xargs", "timeout", "watch", "stdbuf", "setsid", "unbuffer", "flock",
+           "chroot", "nsenter", "script", "parallel", "find", "eval", "su",
+           "bash", "sh", "zsh", "dash", "ksh", "fish", "busybox", "python",
+           "python3", "perl", "ruby", "node", "awk", "lua", "php", "host-exec"}
+
+def load():
+    try:
+        with open(FILE) as f:
+            return [shlex.split(l) for l in f if l.strip()]
+    except (OSError, ValueError):
+        return []
+
+def argv_of(cmd):
+    # The argv of a lone plain host-exec call, else None: anything the
+    # container shell would expand or chain makes the gate ask as before.
+    if any(c in cmd for c in "$`\n"):
+        return None
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.commenters = ""
+    try:
+        words = list(lex)
+    except ValueError:
+        return None
+    if len(words) < 2 or words[0] != "host-exec":
+        return None
+    if any(w and all(c in "();<>|&" for c in w) for w in words):
+        return None
+    return words[1:]
+
+def allowed(argv):
+    return any(argv[:len(p)] == p for p in load())
+
+def suggestions(argv):
+    if os.path.basename(argv[0]) in REFUSED:
+        return []
+    out = [argv[:1]]
+    if len(argv) > 1 and not argv[1].startswith("-"):
+        out.insert(0, argv[:2])
+    return [shlex.join(p) for p in out]
+PY
+
 cat > "$HOOKS_DIR/prompt_gate.py" <<'PY'
-import sys, json, re, os
+import sys, json, re, os, shlex
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -1084,6 +1133,34 @@ prompt = (data.get("prompt") or "").lstrip()
 SENT = "/tmp/vibe-commit-approved-" + re.sub(r"\W", "", str(data.get("session_id")))
 # Background agents report back as injected prompts; they are not a new user turn.
 if prompt.startswith("<task-notification>"):
+    sys.exit(0)
+m = re.fullmatch(r"host-allow(?:\s+(.*))?", prompt.strip(), re.S)
+if m and os.environ.get("VIBE_AGENT"):
+    import host_allow as ha
+    try:
+        words = shlex.split(m.group(1) or "")
+    except ValueError:
+        words = None
+    if not os.path.isdir(ha.DIR):
+        msg = "vibe: this container predates host-allow; restart vibe to recreate it."
+    elif words is None:
+        msg = "vibe: could not parse that host-allow prefix."
+    elif not words:
+        rules = [shlex.join(p) for p in ha.load()]
+        msg = "vibe: host-exec runs these unprompted: " + (", ".join(rules) or "nothing yet")
+    elif os.path.basename(words[0]) in ha.REFUSED:
+        msg = f"vibe: refused, '{words[0]}' would allow any command."
+    else:
+        try:
+            if words not in ha.load():
+                with open(ha.FILE, "a") as f:
+                    f.write(shlex.join(words) + "\n")
+            msg = f"vibe: host-exec {shlex.join(words)} ... now runs without asking (~/.vibe/allow/host-exec on the host)."
+        except OSError as e:
+            msg = f"vibe: could not save the rule: {e}"
+    try: os.remove(SENT)
+    except OSError: pass
+    print(json.dumps({"decision": "block", "reason": msg}))
     sys.exit(0)
 if re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I):
     try: open(SENT, "w").close()
@@ -1218,7 +1295,16 @@ def runs(cmd, progs, sock, env=None):
 RELAY = "/tmp/agent-relay/"
 reason = None
 if os.path.exists(RELAY + "host.sock") and runs(cmd, {"host-exec"}, "host.sock"):
-    reason = "vibe: host-exec runs this on the host itself. Approve each call."
+    import host_allow as ha
+    argv = ha.argv_of(cmd)
+    if not (argv and ha.allowed(argv)):
+        reason = "vibe: host-exec runs this on the host itself."
+        tips = ha.suggestions(argv) if argv else []
+        if tips:
+            reason += " To stop asking for calls like this, send " + " or ".join(
+                f'"host-allow {t}"' for t in tips) + "."
+        else:
+            reason += " Approve each call."
 elif os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
 if reason:
@@ -2034,8 +2120,10 @@ else
     -v "${CLAUDE_STATE}:/home/dev/.local/state/claude"
   )
 fi
+mkdir -p "$VIBE_HOME/allow"
 VOLUMES+=(
   "${SKILLS_VOL[@]}"
+  -v "$VIBE_HOME/allow:/home/dev/.vibe-allow"
   -v "$VIBE_DIR:$VIBE_MOUNT"
   -v "$GRAPHIFY_DIR:$GRAPHIFY_MOUNT"
 )
@@ -2497,7 +2585,7 @@ else
 fi
 
 if ((HOST_ON)); then
-  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. For pipes, redirects, globs or cd on the host, use host-exec bash -c '...'. Its stdin is forwarded to the command; pass a multi-line script inline as host-exec bash -s <<'EOF' ... EOF, never from a file, so the user sees what runs. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Each call needs the user's approval in your permission prompt, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. For pipes, redirects, globs or cd on the host, use host-exec bash -c '...'. Its stdin is forwarded to the command; pass a multi-line script inline as host-exec bash -s <<'EOF' ... EOF, never from a file, so the user sees what runs. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Each call needs the user's approval in your permission prompt unless the user allowlisted it with a host-allow message (vibe handles those; never edit the allowlist yourself), so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
 else
   SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
