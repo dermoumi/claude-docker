@@ -1831,7 +1831,8 @@ if command -v socat &>/dev/null; then
     # The container is shared, so a session without -d cuts off any earlier
     # session's docker access rather than inheriting it.
     if [[ -n "$DOCKER_SOCK" ]]; then
-      start_relay docker "$DOCKER_SOCK"
+      # -t: docker run -i half-closes at stdin EOF; the 0.5s default cuts output
+      start_relay docker "$DOCKER_SOCK" -t 86400
     else
       rm -f "${AGENT_RELAY_DIR}/docker.sock" "${AGENT_RELAY_DIR}/docker.target"
     fi
