@@ -622,16 +622,23 @@ while True:
 
 # Output and exit status share one stream: the handler ends it with NUL + status
 HOST_EXEC='#!/usr/bin/env python3
-import json, os, socket, sys
+import json, os, socket, sys, threading
 SOCK = "/tmp/agent-relay/host.sock"
 if len(sys.argv) < 2:
-    sys.exit("usage: host-exec COMMAND...")
+    sys.exit("usage: host-exec PROGRAM [ARG...]")
 if not os.path.exists(SOCK):
     sys.exit("host-exec: disabled; the user must restart vibe with -H")
 s = socket.socket(socket.AF_UNIX)
 s.connect(SOCK)
-s.sendall(json.dumps({"cwd": os.getcwd(), "cmd": " ".join(sys.argv[1:])}).encode() + b"\n")
-s.shutdown(socket.SHUT_WR)
+s.sendall(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}).encode() + b"\n")
+def pump():
+    try:
+        while data := os.read(0, 65536):
+            s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+threading.Thread(target=pump, daemon=True).start()
 out, held = sys.stdout.buffer, b""
 while chunk := s.recv(65536):
     held += chunk
@@ -1639,16 +1646,26 @@ def finish(msg, code):
     out.write(msg.encode() + b"\0" + str(code).encode())
     out.flush()
     sys.exit(0)
+# Read byte by byte so the stdin bytes that follow stay for the command
+line = b""
+while (c := os.read(0, 1)) and c != b"\n":
+    line += c
 try:
-    req = json.loads(sys.stdin.buffer.readline())
-    cmd, cwd = str(req["cmd"]), os.path.realpath(str(req.get("cwd") or ""))
+    req = json.loads(line)
+    argv, cwd = req["argv"], os.path.realpath(str(req.get("cwd") or ""))
+    assert argv and all(isinstance(a, str) for a in argv)
 except Exception:
     finish("host-exec: bad request\n", 2)
 root = os.environ["VIBE_HOST_ROOT"]
 if not (cwd == root or cwd.startswith(root + "/")) or not os.path.isdir(cwd):
     cwd = os.environ["VIBE_HOST_WORKDIR"]
-rc = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL,
-                    stdout=sys.stdout.fileno(), stderr=subprocess.STDOUT).returncode
+try:
+    rc = subprocess.run(argv, cwd=cwd, stdin=0, stdout=1,
+                        stderr=subprocess.STDOUT).returncode
+except FileNotFoundError:
+    finish(f"host-exec: {argv[0]}: command not found\n", 127)
+except OSError as e:
+    finish(f"host-exec: {argv[0]}: {e.strerror}\n", 126)
 finish("", rc)
 PY
 
@@ -1823,9 +1840,10 @@ if command -v socat &>/dev/null; then
     if ((HOST_ON)); then
       HOST_HANDLER_FILE="$VIBE_HOME/host-exec.py"
       (umask 077; mkdir -p "$VIBE_HOME"; printf '%s\n' "$HOST_HANDLER" > "$HOST_HANDLER_FILE")
+      # -t: socat's default stops relaying 0.5s after the client's stdin ends
       if relay_needed "${AGENT_RELAY_DIR}/host.sock"; then
         VIBE_HOST_ROOT="$TARGET_DIR" VIBE_HOST_WORKDIR="${WORKTREE:-$TARGET_DIR}" \
-          socat "UNIX-LISTEN:${AGENT_RELAY_DIR}/host.sock,fork,mode=600" \
+          socat -t 86400 "UNIX-LISTEN:${AGENT_RELAY_DIR}/host.sock,fork,mode=600" \
           "EXEC:python3 -I ${HOST_HANDLER_FILE}" 2>/dev/null &
         echo "$! host-exec" >> "$SOCAT_PIDFILE"
       fi
@@ -2478,7 +2496,7 @@ else
 fi
 
 if ((HOST_ON)); then
-  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec COMMAND...' runs COMMAND with bash on the host, outside this container, and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root; stdin is closed. Each call needs the user's approval in your permission prompt, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. For pipes, redirects, globs or cd on the host, use host-exec bash -c '...'. Its stdin is forwarded to the command; pass a multi-line script inline as host-exec bash -s <<'EOF' ... EOF, never from a file, so the user sees what runs. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Each call needs the user's approval in your permission prompt, so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
 else
   SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
