@@ -1215,12 +1215,12 @@ def scan(cmd, strict=False):
     # suits scripts for another shell: no newlines, no comments.
     if strict and "\n" in cmd:
         return None
-    toks, word, risky, i = [], None, False, 0
+    toks, word, risky, i = [], None, "", 0
     def end():
         nonlocal word, risky
         if word is not None:
             toks.append(["word", word, risky])
-        word, risky = None, False
+        word, risky = None, ""
     while i < len(cmd):
         c = cmd[i]
         if c in " \t":
@@ -1231,6 +1231,8 @@ def scan(cmd, strict=False):
             if i + 1 >= len(cmd) or cmd[i + 1] == "\n":
                 return None
             word, i = (word or "") + cmd[i + 1], i + 1
+        elif c in "'\"" and (word or "").endswith("$") and "$" in risky:
+            return None  # $'...' and $"..." decode or translate their text
         elif c == "'":
             j = cmd.find("'", i + 1)
             if j < 0:
@@ -1245,7 +1247,7 @@ def scan(cmd, strict=False):
                     if cmd[i + 1] in '$`"\\':
                         i += 1
                 elif cmd[i] in "$`":
-                    risky = True
+                    risky += cmd[i]
                 word, i = word + cmd[i], i + 1
             if i >= len(cmd):
                 return None
@@ -1268,7 +1270,10 @@ def scan(cmd, strict=False):
         else:
             if strict and c == "#" and word is None:
                 return None
-            risky = risky or c in "$`*?[{" or (c == "~" and word is None)
+            if c == "{" and (word or "").endswith("$"):
+                risky += "$"
+            elif c in "$`*?[{" or (c == "~" and word is None):
+                risky += c
             word = (word or "") + c
         i += 1
     end()
@@ -1327,11 +1332,18 @@ SCOPE = {
     "gcloud": {"--project"},
 }
 
+# Scope switches that take no value
+SCOPE_FLAGS = {"systemctl": {"--user", "--system"}, "journalctl": {"--user", "--system"}}
+
 def unscoped(argv):
-    opts = SCOPE.get(os.path.basename(argv[0]), set())
+    prog = os.path.basename(argv[0])
+    opts, flags = SCOPE.get(prog, set()), SCOPE_FLAGS.get(prog, set())
     out, i = argv[:1], 1
     while i < len(argv):
         a = argv[i]
+        if a in flags:
+            i += 1
+            continue
         if a in opts:
             i += 2
             continue
@@ -1372,7 +1384,8 @@ def plain(argv):
                 and not any(a.startswith("-") for a in argv[3:]))
     argv = unscoped(argv)
     return any(len(argv) >= len(r) and r[0] == argv[0] and
-               all(fnmatchcase(a, p) for a, p in zip(argv[1:], r[1:])) for r in RULES)
+               all(fnmatchcase(a, p) and (a == p or "$" not in a)
+                   for a, p in zip(argv[1:], r[1:])) for r in RULES)
 
 # Wrappers that run a command elsewhere: in a pod, a container or over ssh.
 # The inner command must pass the allowlist on its own, once the user has
@@ -1406,8 +1419,26 @@ def opts(words, flags, valued, anywhere=False):
             return i
     return pos if anywhere else None
 
-def script(text, ssh=False):
-    # The argvs of a script another shell will run, else None
+# The only expansions a host script may use: ~, $NAME or ${NAME}, optionally
+# followed by a path. Values come from the host environment, not the agent;
+# an unquoted one can still split into words, which reading commands accept.
+SHAPE = re.compile(r"(~[\w.-]*|\$([A-Za-z]\w*)|\$\{([A-Za-z]\w*)\})(/[\w.@%+=:,/-]*)?", re.ASCII)
+
+def expansion(text):
+    m = SHAPE.fullmatch(text)
+    name = m and (m.group(2) or m.group(3) or "")
+    return bool(m) and name not in ("PWD", "OLDPWD") and not name.startswith("BASH")
+
+def wildcard(text):
+    # Only a wildcard leading its word, or in an option's name, can expand to
+    # an option: /x/*.py and --include=*.py cannot
+    star = min(text.find(c) % (len(text) + 1) for c in "*?[")
+    return star > 0 and (not text.startswith("-") or "=" in text[:star])
+
+def script(text, ssh=False, host=False, glob=False):
+    # The argvs of a script another shell will run, else None. host allows
+    # $NAME and ~, which the host shell fills from its own environment. glob
+    # allows wildcards in pods and containers, but no brace expansion.
     if ssh and (any(c in text for c in "!^") or re.search(r"(^|\s)=", text)):
         return None
     toks = scan(text, strict=True)
@@ -1436,12 +1467,16 @@ def script(text, ssh=False):
                     return None
                 i += 2
                 continue
-            if risky:
+            if risky and not (glob and set(risky) <= set("*?[") and wildcard(text)) and not (
+                    host and set(risky) <= {"$", "~"} and expansion(text)):
                 return None
             if kind == "word":
                 words.append(text)
             i += 1
         if not words:
+            return None
+        # Scoping options drop a value, so an empty one would shift the rest
+        if any("$" in w for w in words) and os.path.basename(words[0]) in SCOPE:
             return None
         out.append(words)
     return out
@@ -1501,9 +1536,17 @@ def unwrap(argv):
     if inner[0] in SHELLS:
         if len(inner) != 3 or inner[1] != "-c":
             return False
-        calls = script(inner[2])
+        calls = script(inner[2], glob=marker[0] != "ssh")
         return (marker, target, calls) if calls else False
     return marker, target, [inner]
+
+def host_script(argv):
+    # The argvs of a host "sh -c SCRIPT", [] when unclear, None for no script
+    if argv[0] not in SHELLS:
+        return None
+    if len(argv) != 3 or argv[1] != "-c":
+        return []
+    return script(argv[2], host=True) or []
 
 def marked(marker, target):
     for r in RULES:
@@ -1516,6 +1559,9 @@ def marked(marker, target):
 def allowed(argv):
     global RULES
     RULES = load() + [["!" + p] + pats for p, pats in NEVER.items()]
+    calls = host_script(argv)
+    if calls is not None:
+        return bool(calls) and all(unwrap(c) is None and plain(c) for c in calls)
     w = unwrap(argv)
     if w is None or plain(argv):
         return plain(argv)
@@ -1542,6 +1588,10 @@ def blanket(words):
     return False
 
 def suggestions(argv):
+    calls = host_script(argv)
+    if calls:
+        bad = [c for c in calls if unwrap(c) is not None or not plain(c)]
+        return suggestions(bad[0]) if bad else []
     w = unwrap(argv)
     if w:
         marker, target, calls = w
