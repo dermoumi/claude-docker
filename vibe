@@ -225,6 +225,14 @@ set_profile_paths() {
     CLAUDE_HOME="${HOME}/.claude"
     CLAUDE_JSON="${HOME}/.claude.json"
     CLAUDE_MOUNT=/home/dev/.claude
+    # Each logged-in vibe claude profile becomes <model>@<profile> in opencode.
+    CLAUDE_PROFILE_VOLS=()
+    local dir name
+    for dir in "${VIBE_HOME}"/profiles/*/claude; do
+      [[ -f "$dir/.credentials.json" ]] || continue
+      name="$(basename "$(dirname "$dir")")"
+      CLAUDE_PROFILE_VOLS+=(-v "${dir}:/home/dev/.claude-profiles/${name}")
+    done
   elif [[ -n "$PROFILE" ]]; then
     AGENT_HOME="${VIBE_HOME}/profiles/${PROFILE}/claude"
     CLAUDE_JSON="${VIBE_HOME}/profiles/${PROFILE}/claude.json"
@@ -327,6 +335,19 @@ else
     echo '"'"'{}'"'"' > "$HOME/.claude/claude.json"
   fi
   ln -sf "$HOME/.claude/claude.json" "$HOME/.claude.json"
+fi
+
+if [[ -d "$HOME/.claude-profiles" ]]; then
+  models=()
+  for dir in "$HOME"/.claude-profiles/*; do
+    p="$(basename "$dir")"
+    for m in fable opus sonnet haiku; do
+      models+=("\"$m@$p\": {\"modelID\": \"$m\", \"name\": \"$m@$p\", \"settings\": {\"configDir\": \"$dir\"}}")
+    done
+  done
+  sudo mkdir -p /etc/opencode
+  (IFS=,; echo "{\"providers\": {\"claude-agent\": {\"models\": {${models[*]}}}}}") \
+    | sudo tee /etc/opencode/opencode.json >/dev/null
 fi
 
 if [[ "${VIBE_BROWSER:-}" == "1" ]]; then
@@ -796,7 +817,7 @@ if ((ISOLATED)); then
   fi
   if ((IS_OC)); then
     mkdir -p "$OC_DATA"
-    OC_EXTRA=()
+    OC_EXTRA=("${CLAUDE_PROFILE_VOLS[@]}")
     [[ -d "$CLAUDE_HOME" ]] && OC_EXTRA+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
     [[ -f "$CLAUDE_JSON" ]] && OC_EXTRA+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
     exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
@@ -2131,6 +2152,7 @@ elif ((IS_OC)); then
   VOLUMES+=(
     -v "${AGENT_HOME}:${AGENT_MOUNT}"
     -v "${OC_DATA}:${OC_DATA_MOUNT}"
+    "${CLAUDE_PROFILE_VOLS[@]}"
   )
   [[ -d "$CLAUDE_HOME" ]] && VOLUMES+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
   [[ -f "$CLAUDE_JSON" ]] && VOLUMES+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
