@@ -1396,7 +1396,8 @@ def unscoped(argv):
 KUBE = ["--kubeconfig*", "--config*", "--server*", "-s", "-s?*", "--token*",
         "--as*", "--kube-apiserver*", "--kube-token*", "--kube-as-*",
         "--post-renderer*", "--profile-output*", "--cache-dir*",
-        "--certificate-authority*", "--insecure-skip-tls-verify*", "--tls-server-name*"]
+        "--certificate-authority*", "--insecure-skip-tls-verify*", "--tls-server-name*",
+        "--log*"]
 NEVER = {"kubectl": KUBE, "oc": KUBE, "helm": KUBE,
          "aws": ["--endpoint-url*"],
          "gcloud": ["--impersonate-service-account*", "--access-token-file*"]}
@@ -1405,8 +1406,16 @@ def like(a, p):
     # Smart case: a pattern with capitals matches case-sensitively
     return fnmatchcase(a, p) if p != p.lower() else fnmatchcase(a.lower(), p)
 
+def flags(prog, args):
+    # kubectl reads _ in flag names as -: --dry_run is --dry-run
+    if prog not in ("kubectl", "oc"):
+        return args
+    return [a.split("=", 1)[0].replace("_", "-") + a[len(a.split("=", 1)[0]):]
+            if a.startswith("--") else a for a in args]
+
 def denied(argv, args, rules=None):
     prog = os.path.basename(argv[0])
+    args = flags(prog, args)
     return any(r[0] in ("!" + argv[0], "!" + prog) and any(
         like(a, p) for a in args for p in r[1:])
         for r in (RULES if rules is None else rules))
@@ -1429,7 +1438,8 @@ def plain(argv):
 SHELLS = {"sh", "bash", "ash", "dash", "/bin/sh", "/bin/bash", "/bin/ash", "/bin/dash",
           "/usr/bin/bash", "/usr/bin/sh"}
 MARKERS = [["kubectl", "exec"], ["oc", "exec"], ["docker", "exec"], ["podman", "exec"],
-           ["docker", "compose", "exec"], ["docker-compose", "exec"], ["ssh"], ["ssht"]]
+           ["docker", "compose", "exec"], ["docker-compose", "exec"], ["ssh"], ["ssht"],
+           ["kubectl", "dry-run"], ["oc", "dry-run"]]
 QUIET = [[">", "/dev/null"], [">>", "/dev/null"], [">&", "1"], [">&", "2"]]
 
 def opts(words, flags, valued, anywhere=False):
@@ -1592,6 +1602,27 @@ def marked(marker, target):
                 return True
     return False
 
+# Built-in kubectl verbs that take --dry-run; anything else may be a plugin
+DRY_VERBS = {"apply", "create", "delete", "patch", "replace", "scale", "label", "annotate",
+             "set", "expose", "run", "autoscale", "taint", "drain", "cordon", "uncordon",
+             "rollout"}
+
+def dry_run(argv):
+    # A kubectl or oc change that only simulates: every --dry-run before any
+    # "--" says server or client. Opted in with "@kubectl dry-run".
+    if argv[0] not in ("kubectl", "oc") or denied(argv, argv[1:]):
+        return False
+    own = argv[:argv.index("--")] if "--" in argv else argv
+    own = own[:1] + flags(argv[0], own[1:])
+    rest = unscoped(own)[1:]
+    at = [i for i, a in enumerate(own) if a.startswith("--dry-run")]
+    # A value-taking option just before would swallow it: -n --dry-run=server
+    return (bool(rest) and rest[0] in DRY_VERBS and bool(at)
+            and all(own[i] in ("--dry-run=server", "--dry-run=client") for i in at)
+            and all(not own[i - 1].startswith("-") or "=" in own[i - 1] for i in at)
+            and not any(a.startswith(("--edit", "--enable-", "--helm-", "--force", "--prune",
+                                      "--resolve", "--list")) for a in own))
+
 def allowed(argv):
     global RULES
     RULES = load() + [["!" + p] + pats for p, pats in NEVER.items()]
@@ -1602,7 +1633,7 @@ def allowed(argv):
         return bool(calls) and all(unwrap(c) is None and plain(c) for c in calls)
     w = unwrap(argv)
     if w is None or plain(argv):
-        return plain(argv)
+        return plain(argv) or (dry_run(argv) and marked([argv[0], "dry-run"], ""))
     if w is False or denied(argv, argv[1:], load()):
         return False
     marker, target, calls = w
@@ -1626,6 +1657,8 @@ def blanket(words):
     return False
 
 def suggestions(argv):
+    if dry_run(argv) and not marked([argv[0], "dry-run"], ""):
+        return [f"@{argv[0]} dry-run"]
     calls = host_script(argv)
     if calls:
         bad = [c for c in calls if unwrap(c) is not None or not plain(c)]
@@ -1675,15 +1708,20 @@ if m and os.environ.get("VIBE_AGENT"):
     elif os.path.basename(words[0]) in ha.REFUSED or ha.blanket(words):
         msg = f"vibe: refused, '{shlex.join(words)}' would allow any command."
     elif words[0].startswith("@") and not any(
-            [words[0][1:]] + words[1:len(m)] == m and len(words) <= len(m) + 1 for m in ha.MARKERS):
+            [words[0][1:]] + words[1:len(m)] == m and
+            len(words) <= len(m) + (m[-1] != "dry-run") for m in ha.MARKERS):
         msg = ("vibe: refused, markers are @kubectl exec, @oc exec, @docker exec, @podman exec, "
-               "@docker compose exec, @docker-compose exec, @ssh or @ssht, plus an optional target pattern.")
+               "@docker compose exec, @docker-compose exec, @ssh or @ssht, plus an optional target "
+               "pattern, or @kubectl dry-run and @oc dry-run.")
     else:
         try:
             if words not in ha.load():
                 with open(ha.FILE, "a") as f:
                     f.write(shlex.join(words) + "\n")
-            if words[0].startswith("@"):
+            if words[1:2] == ["dry-run"]:
+                msg = (f"vibe: {words[0][1:]} changes with --dry-run=server or --dry-run=client "
+                       f"now run without asking (~/.vibe/allow/host-exec on the host).")
+            elif words[0].startswith("@"):
                 msg = (f"vibe: allowlisted commands now also run without asking through "
                        f"{shlex.join([words[0][1:]] + words[1:])} (~/.vibe/allow/host-exec on the host).")
             else:
@@ -3192,7 +3230,9 @@ else
 fi
 
 if ((HOST_ON)); then
-  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. For pipes, redirects, globs or cd on the host, use host-exec bash -c '...'. Its stdin is forwarded to the command; pass a multi-line script inline as host-exec bash -s <<'EOF' ... EOF, never from a file, so the user sees what runs. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Each call needs the user's approval in your permission prompt unless the user allowlisted it with a host-allow message (vibe handles those; never edit the allowlist yourself), so call it directly in a Bash call that does one clear thing, never through scripts or raw socket access, and only for what cannot be done in this container."$'\n\n'
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Use it only for what cannot be done in this container, call it directly in a Bash call (never through scripts, xargs, eval, variables holding the name, or raw socket access: those are refused or need approval), and never edit the allowlist yourself; the user grows it by sending host-allow messages, which vibe handles."$'\n\n'
+  SYSTEM_PROMPT+="Calls on the user's allowlist run without a prompt; every other call waits for the user's approval. Read the allowlist with: cat ~/.vibe-allow/host-exec. A rule like 'kubectl get' allows any call whose leading words match (wildcards allowed); '!PROG PATTERN' refuses calls with a matching argument; namespace and context options (kubectl -n/--context, helm --kube-context, aws --profile/--region, systemctl --user) are ignored when matching. Shape calls so they match: put the subcommand right after the program and options after it (kubectl get pods -n x, not kubectl --request-timeout 5s get pods), and do filtering and saving in the container (host-exec kubectl get pods -o yaml | grep image | head, or > \$TMPFILE): pipes, redirects and variables are fine outside the host-exec words, but host-exec arguments must not contain \$VAR (even double-quoted), \$(...), backticks or unquoted globs. Keep a call that needs approval separate from allowlisted ones, so only it waits."$'\n\n'
+  SYSTEM_PROMPT+="For several host reads in one go, host-exec bash -c 'A; B | C' also runs unprompted when every command in it is allowlisted and it uses only ; && || |, \$NAME, \${NAME} or ~ at the start of a word (a path may follow), and redirects to /dev/null or 2>&1 (no globs, \$(...), other redirects, comments, newlines, \$ in kubectl, helm, aws or gcloud commands, or kubectl exec, docker exec or ssh inside). Rules marked @kubectl exec, @docker exec or @ssh HOST make allowlisted commands run unprompted inside pods, containers or those ssh hosts too: use kubectl exec POD -- CMD or -- sh -c 'A; B | C' (globs allowed there, but not at the start of a word or in an option name; no {a,b}; no \$VAR; no -t/-it; docker compose exec needs -T) and ssh HOST CMD with only -p, -l and simple flags. With @kubectl dry-run, kubectl apply/create/delete/patch and other changes run unprompted when they carry --dry-run=server or --dry-run=client (with the =, right after the resource or a --name=value option, not after an option that takes a separate value; no --force, --prune or set env --list). sed is allowed only as sed -n N,Mp FILE. For multi-line scripts use host-exec bash -s <<'EOF' ... EOF, never a file, so the user sees what runs; that always needs approval."$'\n\n'
 else
   SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
