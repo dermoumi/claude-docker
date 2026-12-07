@@ -376,7 +376,7 @@ EOF
       desc="Advisor on Claude Opus. Reviews a plan, a stuck problem or finished work and returns guidance."
       escalate="Escalation: if the agent is stuck and you cannot see a way forward either, end with \"Escalate to advisor-fable\" and one line on what Fable should focus on. Fable is expensive: never recommend it for routine reviews, or when your own advice gives a clear next step."
     else
-      desc="Advisor on Claude Fable, expensive. Launch only when the user explicitly asks for it, or when advisor-opus recommends escalating to Fable. Use advisor-opus for everything else."
+      desc="Advisor on Claude Fable, expensive. Launch for security work (permission gates, allowlists, sandboxing, auth, secrets, parsing untrusted input), when the user explicitly asks for it, or when advisor-opus recommends escalating to Fable. Use advisor-opus for everything else."
       escalate="Do not recommend escalating further."
     fi
     sudo tee /etc/opencode/agents/advisor-$m.md >/dev/null <<EOF
@@ -1150,7 +1150,9 @@ If you are not Claude Opus or Fable, consult the `advisor-opus` subagent on task
 
 Skip it for short tasks where the next step is obvious. The advisor sees only your brief: include the task, your plan or changes, the relevant files and what you tried. Wait for its report before continuing, and weigh its advice against the evidence instead of following it blindly.
 
-Use `advisor-fable` only when the user explicitly asks for it, or when `advisor-opus` recommends escalating to it. Then pass Fable the same brief plus the advice from Opus. Never decide to use it on your own.
+Security work goes to `advisor-fable` instead, whatever model you are: permission gates, allowlists, sandboxing, authentication, secrets, or parsing untrusted input. Consult it on the plan before implementing and on the result before declaring done, and give it your tests.
+
+Otherwise use `advisor-fable` only when the user explicitly asks for it, or when `advisor-opus` recommends escalating to it. Then pass Fable the same brief plus the advice from Opus.
 ADVISOR
   inject_section "## Advisor (maintained by the vibe utility)" "$ADVISOR_CONTENT"
 fi
