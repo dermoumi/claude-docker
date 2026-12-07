@@ -1202,22 +1202,112 @@ def load():
     except (OSError, ValueError):
         return []
 
-def argv_of(cmd):
-    # The argv of a lone plain host-exec call, else None: anything the
-    # container shell would expand or chain makes the gate ask as before.
-    if any(c in cmd for c in "$`\n"):
+HOSTISH = ("host-exec", "host.sock", "agent-relay")
+SEPS = {";", "&&", "||", "|", "|&", "&", "\n"}
+REDIRS = {">", ">>", "<", ">&", "<&", "&>", "&>>", ">|"}
+
+def scan(cmd):
+    # Bash-like tokens: [kind, text, risky] with kind word, fd or op. risky
+    # marks a word the container shell would expand. None when unsure.
+    toks, word, risky, i = [], None, False, 0
+    def end():
+        nonlocal word, risky
+        if word is not None:
+            toks.append(["word", word, risky])
+        word, risky = None, False
+    while i < len(cmd):
+        c = cmd[i]
+        if c in " \t":
+            end()
+        elif c == "\r":
+            return None
+        elif c == "\\":
+            if i + 1 >= len(cmd) or cmd[i + 1] == "\n":
+                return None
+            word, i = (word or "") + cmd[i + 1], i + 1
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            word, i = (word or "") + cmd[i + 1:j], j
+        elif c == '"':
+            word, i = word or "", i + 1
+            while i < len(cmd) and cmd[i] != '"':
+                if cmd[i] == "\\" and i + 1 < len(cmd):
+                    if cmd[i + 1] == "\n":
+                        return None
+                    if cmd[i + 1] in '$`"\\':
+                        i += 1
+                elif cmd[i] in "$`":
+                    risky = True
+                word, i = word + cmd[i], i + 1
+            if i >= len(cmd):
+                return None
+        elif c in "()":
+            return None
+        elif c in ";&|<>\n":
+            fd = word is not None and word.isdigit() and not risky and c in "<>"
+            if fd:
+                toks.append(["fd", word, False])
+                word = None
+            end()
+            j = i + 1
+            while c != "\n" and j < len(cmd) and cmd[j] in ";&|<>":
+                j += 1
+            op = cmd[i:j]
+            if op not in SEPS and op not in REDIRS:
+                return None
+            toks.append(["op", op, False])
+            i = j - 1
+        else:
+            risky = risky or c in "$`*?[{" or (c == "~" and word is None)
+            word = (word or "") + c
+        i += 1
+    end()
+    return toks
+
+def host_calls(cmd):
+    # The argvs of the host-exec calls in a pipeline or list, else None. Other
+    # segments run in the container and may pipe, redirect or expand freely;
+    # a host-exec segment must be plain, as the container shell would rewrite
+    # its arguments otherwise. Anything unclear returns None and the gate asks.
+    toks = scan(cmd)
+    if toks is None or any(h in cmd for h in HOSTISH[1:]):
         return None
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lex.commenters = ""
-    try:
-        words = list(lex)
-    except ValueError:
+    segs, cur = [], []
+    for t in toks:
+        if t[0] == "op" and t[1] in SEPS:
+            segs.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    segs.append(cur)
+    calls = []
+    for seg in segs:
+        if not seg or seg[0][:2] != ["word", "host-exec"] or seg[0][2]:
+            continue
+        words, i = [], 1
+        while i < len(seg):
+            kind, text, risky = seg[i]
+            if kind == "op":
+                # The container shell opens the target: a plain $VAR is fine
+                tgt = seg[i + 1] if i + 1 < len(seg) else None
+                if not tgt or tgt[0] != "word" or "`" in tgt[1] or "$(" in tgt[1]:
+                    return None
+                i += 2
+                continue
+            if kind == "word":
+                if risky:
+                    return None
+                words.append(text)
+            i += 1
+        if not words:
+            return None
+        calls.append(words)
+    # Every mention of host-exec must be one of the calls matched above
+    if not calls or cmd.count("host-exec") != len(calls):
         return None
-    if len(words) < 2 or words[0] != "host-exec":
-        return None
-    if any(w and all(c in "();<>|&" for c in w) for w in words):
-        return None
-    return words[1:]
+    return calls
 
 # Options that only pick the target namespace, context or account. Rules match
 # as if they were absent, so "kubectl get" also covers "kubectl -n ns get".
@@ -1245,10 +1335,21 @@ def unscoped(argv):
 
 # "PROG WORD..." allows calls whose leading words match, wildcards allowed.
 # "!PROG PATTERN..." refuses any call to PROG with an argument matching one.
+# Flags that swap in another config, server, identity or helper binary: a
+# kubeconfig can run commands, and another server would receive the token.
+KUBE = ["--kubeconfig*", "--config*", "--server*", "-s", "-s?*", "--token*",
+        "--as*", "--kube-apiserver*", "--kube-token*", "--kube-as-*",
+        "--post-renderer*", "--profile-output*", "--cache-dir*",
+        "--certificate-authority*", "--insecure-skip-tls-verify*", "--tls-server-name*"]
+NEVER = {"kubectl": KUBE, "oc": KUBE, "helm": KUBE,
+         "aws": ["--endpoint-url*"],
+         "gcloud": ["--impersonate-service-account*", "--access-token-file*"]}
+
 def allowed(argv):
-    rules = load()
+    rules = load() + [["!" + p] + pats for p, pats in NEVER.items()]
+    prog = os.path.basename(argv[0])
     for r in rules:
-        if r[0] == "!" + argv[0] and any(
+        if r[0] in ("!" + argv[0], "!" + prog) and any(
                 fnmatchcase(a.lower(), p.lower()) for a in argv[1:] for p in r[1:]):
             return False
     argv = unscoped(argv)
@@ -1435,23 +1536,66 @@ def runs(cmd, progs, sock, env=None):
 # Each relay socket is the access itself: a session without -d or -H removes
 # it, and the shared container regains it whenever any session passes the flag.
 RELAY = "/tmp/agent-relay/"
-reason = None
-if os.path.exists(RELAY + "host.sock") and runs(cmd, {"host-exec"}, "host.sock"):
+reason, decision = None, "ask"
+# Also look past quotes and escapes, which can split the name: host-ex""ec
+plain = re.sub(r"[\\'\"]", "", cmd.replace("\\\n", ""))
+
+CONNECT = {"socat", "nc", "ncat", "netcat", "curl", "python", "python3", "node",
+           "perl", "ruby", "php"}
+
+def obfuscated():
+    # Ways to reach the host that no plain command needs: refused, not asked.
+    # Computed names and eval count only when host-exec is named but never run.
+    direct = runs(cmd, {"host-exec"}, "host.sock")
+    if runs(plain, {"host-exec"}, "host.sock") and not direct:
+        return "quotes or escapes split the host-exec name"
+    hidden = "host-exec" in plain and not re.search(r"(?:^|[;&|\n]\s*)host-exec(?:\s|$)", cmd)
+    segs = re.split(r"[;&|(){}\n]", cmd)
+    heads = {os.path.basename(w[0].strip("'\"")) for w in (g.split() for g in segs) if w}
+    if ("host.sock" in cmd or "agent-relay" in cmd) and heads & CONNECT:
+        return "it reaches for the host relay directly"
+    for seg in segs:
+        words = [w.strip("'\"") for w in seg.split()]
+        words = [w for w in words if w]
+        while words and (words[0] in KEYWORDS or re.match(r"\w+=", words[0])):
+            words.pop(0)
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        if head == "eval" and hidden:
+            return "eval builds the command at run time"
+        name = words[0]
+        if head in WRAP:
+            rest = [w for w in words[1:]
+                    if not (w.startswith("-") or w.isdigit() or re.match(r"\w+=", w))]
+            name = rest[0] if rest else ""
+        if name[:1] in ("$", "`") and hidden:
+            return "the command name is computed at run time"
+    return None
+
+if os.path.exists(RELAY + "host.sock") and (why := obfuscated()):
+    decision = "deny"
+    reason = (f"vibe: refused, {why}. Host access goes through a plain "
+              "host-exec PROGRAM ARGS call, written out in the command.")
+elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.sock") or
+                                              runs(plain, {"host-exec"}, "host.sock")):
     import host_allow as ha
-    argv = ha.argv_of(cmd)
-    if not (argv and ha.allowed(argv)):
+    calls = ha.host_calls(cmd)
+    denied = [a for a in calls if not ha.allowed(a)] if calls else None
+    if denied != []:
         reason = "vibe: host-exec runs this on the host itself."
-        tips = ha.suggestions(argv) if argv else []
+        tips = ha.suggestions(denied[0]) if denied else []
         if tips:
             reason += " To stop asking for calls like this, send " + " or ".join(
                 f'"host-allow {t}"' for t in tips) + "."
         else:
             reason += " Approve each call."
-elif os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
+# Checked even when host-exec passed: one command may chain both.
+if not reason and os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
 if reason:
     print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "ask",
+        "hookEventName": "PreToolUse", "permissionDecision": decision,
         "permissionDecisionReason": reason}}))
 sys.exit(0)
 PY
@@ -1579,10 +1723,11 @@ function hook(name: string, payload: object) {
   });
 }
 
-function gateReason(command: string): string | undefined {
+function gate(command: string): { deny: boolean; reason: string } | undefined {
   try {
-    const out = JSON.parse(hook("gate.py", { tool_input: { command } }).stdout);
-    return out.hookSpecificOutput?.permissionDecisionReason;
+    const out = JSON.parse(hook("gate.py", { tool_input: { command } }).stdout).hookSpecificOutput;
+    return out?.permissionDecisionReason &&
+      { deny: out.permissionDecision === "deny", reason: out.permissionDecisionReason };
   } catch { return undefined; }
 }
 
@@ -1602,8 +1747,10 @@ export default function (pi: any) {
       session_id: ctx.sessionManager.getSessionId(),
     });
     if (r.status === 2) return { block: true, reason: r.stderr };
-    const ask = gateReason(event.input.command);
-    if (!ask) return;
+    const g = gate(event.input.command);
+    if (!g) return;
+    if (g.deny) return { block: true, reason: g.reason };
+    const ask = g.reason;
     if (!ctx.hasUI) return { block: true, reason: `${ask} No UI to approve it in.` };
     if (!(await ctx.ui.confirm("vibe: approve this command?", `${ask}\n\n${event.input.command}`))) {
       return { block: true, reason: "The user declined this command." };
@@ -1650,10 +1797,11 @@ function runHook(name: string, payload: object) {
   });
 }
 
-function gateReason(command: string): string | undefined {
+function gate(command: string): { deny: boolean; reason: string } | undefined {
   try {
-    const out = JSON.parse(runHook("gate.py", { tool_input: { command } }).stdout);
-    return out.hookSpecificOutput?.permissionDecisionReason;
+    const out = JSON.parse(runHook("gate.py", { tool_input: { command } }).stdout).hookSpecificOutput;
+    return out?.permissionDecisionReason &&
+      { deny: out.permissionDecision === "deny", reason: out.permissionDecisionReason };
   } catch { return undefined; }
 }
 
@@ -1664,10 +1812,11 @@ export default {
     if (process.env.VIBE_CAN_ASK === "1" && typeof ctx.permission?.hook === "function") {
       await ctx.permission.hook("evaluate", (event: any) => {
         if (event.action !== "shell") return;
-        const ask = (event.resources ?? []).map((c: string) => gateReason(c)).find(Boolean);
-        if (ask && event.effect !== "deny") {
-          event.effect = "ask";
-          event.message = ask;
+        const gs = (event.resources ?? []).map((c: string) => gate(c)).filter(Boolean);
+        const g = gs.find((x: any) => x.deny) ?? gs[0];
+        if (g && event.effect !== "deny") {
+          event.effect = g.deny ? "deny" : "ask";
+          event.message = g.reason;
         }
       });
       canAsk = true;
@@ -1694,9 +1843,10 @@ export default {
       });
       if (r.status === 2) throw new Error(r.stderr);
       // --auto and run approve every "ask", so a gated command is refused there
-      const ask = gateReason(event.input?.command ?? "");
-      if (ask && !canAsk) {
-        throw new Error(`${ask} This ocd session cannot ask; restart it interactively with -a.`);
+      const g = gate(event.input?.command ?? "");
+      if (g?.deny) throw new Error(g.reason);
+      if (g && !canAsk) {
+        throw new Error(`${g.reason} This ocd session cannot ask; restart it interactively with -a.`);
       }
     });
 
