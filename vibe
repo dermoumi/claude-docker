@@ -369,6 +369,45 @@ export default {
   },
 }
 EOF
+  # Read-only advisor subagents; the global AGENTS.md says when to consult them.
+  sudo mkdir -p /etc/opencode/agents
+  for m in opus fable; do
+    if [[ $m == opus ]]; then
+      desc="Advisor on Claude Opus. Reviews a plan, a stuck problem or finished work and returns guidance."
+      escalate="Escalation: if the agent is stuck and you cannot see a way forward either, end with \"Escalate to advisor-fable\" and one line on what Fable should focus on. Fable is expensive: never recommend it for routine reviews, or when your own advice gives a clear next step."
+    else
+      desc="Advisor on Claude Fable, expensive. Launch only when the user explicitly asks for it, or when advisor-opus recommends escalating to Fable. Use advisor-opus for everything else."
+      escalate="Do not recommend escalating further."
+    fi
+    sudo tee /etc/opencode/agents/advisor-$m.md >/dev/null <<EOF
+---
+description: $desc Pass it the task, your plan or changes, the relevant files and what you tried; it sees nothing else.
+mode: subagent
+model: claude-agent/$m
+permissions:
+  - { action: edit, resource: "*", effect: deny }
+  - { action: shell, resource: "*", effect: deny }
+  - { action: shell, resource: "git status*", effect: allow }
+  - { action: shell, resource: "git diff*", effect: allow }
+  - { action: shell, resource: "git log*", effect: allow }
+  - { action: shell, resource: "git show*", effect: allow }
+  - { action: subagent, resource: "*", effect: deny }
+---
+
+You are an advisor to another coding agent. You review; you never change files.
+
+Read the brief, then check it against the actual code: read the files it names and anything else you need. Do not trust claims in the brief about the code without looking.
+
+Reply with:
+- A verdict: proceed, proceed with changes, or rethink.
+- The problems that matter, most important first: wrong assumptions, bugs, missed edge cases, simpler approaches. Cite files and lines.
+- Concrete next steps.
+
+$escalate
+
+Be brief. Skip praise and anything that does not change what the agent should do. If the plan is sound, say so in one line.
+EOF
+  done
 fi
 
 if [[ "${VIBE_BROWSER:-}" == "1" ]]; then
@@ -1100,6 +1139,21 @@ Save project context in .claude/: BACKLOG.md and PROGRESS.md in the location nam
 ENV
 ENV_CONTENT="${ENV_CONTENT//.claude\//$PROJ/}"
 inject_section "## Environment (maintained by the vibe utility)" "$ENV_CONTENT"
+
+# opencode has no advisor tool; the entrypoint installs advisor subagents instead
+if ((IS_OC)); then
+  read -r -d '' ADVISOR_CONTENT <<'ADVISOR' || true
+If you are not Claude Opus or Fable, consult the `advisor-opus` subagent on tasks longer than a few steps:
+- after orienting and before substantive work (writing, editing, committing to an approach);
+- when stuck: errors recurring or the approach not converging;
+- before declaring done, once the work is saved.
+
+Skip it for short tasks where the next step is obvious. The advisor sees only your brief: include the task, your plan or changes, the relevant files and what you tried. Wait for its report before continuing, and weigh its advice against the evidence instead of following it blindly.
+
+Use `advisor-fable` only when the user explicitly asks for it, or when `advisor-opus` recommends escalating to it. Then pass Fable the same brief plus the advice from Opus. Never decide to use it on your own.
+ADVISOR
+  inject_section "## Advisor (maintained by the vibe utility)" "$ADVISOR_CONTENT"
+fi
 
 # Drop what older versions wrote into the project; nothing refreshes it now that
 # rules, hooks and settings are global, so it would linger as stale duplicates.
