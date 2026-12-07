@@ -710,6 +710,9 @@ while True:
 HOST_EXEC='#!/usr/bin/env python3
 import json, os, socket, sys, threading
 SOCK = "/tmp/agent-relay/host.sock"
+if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
+    print("usage: host-exec PROGRAM [ARG...]\nRuns PROGRAM on the host with these exact arguments.")
+    sys.exit(0)
 if len(sys.argv) < 2:
     sys.exit("usage: host-exec PROGRAM [ARG...]")
 if not os.path.exists(SOCK):
@@ -1206,6 +1209,11 @@ def load():
         return []
 
 HOSTISH = ("host-exec", "host.sock", "agent-relay")
+# Commands that may name the host-exec script without running it
+READERS = {"cat", "head", "tail", "less", "ls", "stat", "file", "wc", "grep",
+           "readlink", "realpath", "md5sum", "sha256sum", "diff"}
+# What a read of the script may be piped into
+FILTERS = READERS | {"sort", "cut", "tr", "nl", "uniq"}
 SEPS = {";", "&&", "||", "|", "|&", "&", "\n"}
 REDIRS = {">", ">>", "<", ">&", "<&", "&>", "&>>", ">|"}
 
@@ -1279,6 +1287,11 @@ def scan(cmd, strict=False):
     end()
     return toks
 
+def quiet(seg):
+    # Redirects only to /dev/null or between stdout and stderr
+    return all(t[0] != "op" or [t[1], seg[k + 1][1] if k + 1 < len(seg) else ""] in QUIET
+               for k, t in enumerate(seg))
+
 def host_calls(cmd):
     # The argvs of the host-exec calls in a pipeline or list, else None. Other
     # segments run in the container and may pipe, redirect or expand freely;
@@ -1287,17 +1300,33 @@ def host_calls(cmd):
     toks = scan(cmd)
     if toks is None or any(h in cmd for h in HOSTISH[1:]):
         return None
-    segs, cur = [], []
+    segs, seps, cur = [], [], []
     for t in toks:
         if t[0] == "op" and t[1] in SEPS:
             segs.append(cur)
+            seps.append(t[1])
             cur = []
         else:
             cur.append(t)
     segs.append(cur)
-    calls = []
-    for seg in segs:
-        if not seg or seg[0][:2] != ["word", "host-exec"] or seg[0][2]:
+    seps.append(None)
+    calls, heads, read = [], [], False
+    for n, seg in enumerate(segs):
+        if not seg or seg[0][0] != "word" or os.path.basename(seg[0][1]) != "host-exec" or seg[0][2]:
+            # Reading the host-exec script is fine; anything else may run it
+            if any("host-exec" in t[1] for t in seg):
+                # Only read it where nothing can keep a copy: no file
+                # redirects, and the rest of the pipeline only filters
+                if (seg[0][0] != "word" or seg[0][1] not in READERS or not quiet(seg)
+                        or any("host-exec" in t[1] and t[2] for t in seg)):
+                    return None
+                k = n
+                while seps[k] in ("|", "|&"):
+                    nxt = segs[k + 1]
+                    if not nxt or nxt[0][0] != "word" or nxt[0][1] not in FILTERS or not quiet(nxt):
+                        return None
+                    k += 1
+                read = True
             continue
         words, i = [], 1
         while i < len(seg):
@@ -1317,8 +1346,15 @@ def host_calls(cmd):
         if not words:
             return None
         calls.append(words)
-    # Every mention of host-exec must be one of the calls matched above
-    if not calls or cmd.count("host-exec") != len(calls):
+        heads.append(seg[0][1])
+    # Every bare mention of host-exec must be one of the calls matched above;
+    # path mentions were checked as calls or reads
+    bare = len(re.findall(r"(?<!/)host-exec", cmd))
+    if not calls or bare != heads.count("host-exec"):
+        return None
+    # A read path could feed a runner: ls .../host-exec | xargs -I{} {} rm
+    if read and any(seg and os.path.basename(seg[0][1]) in REFUSED - {"host-exec"} | {"source", "."}
+                    for seg in segs):
         return None
     return calls
 
@@ -1559,6 +1595,8 @@ def marked(marker, target):
 def allowed(argv):
     global RULES
     RULES = load() + [["!" + p] + pats for p, pats in NEVER.items()]
+    if argv in (["-h"], ["--help"]):
+        return True  # host-exec answers these itself
     calls = host_script(argv)
     if calls is not None:
         return bool(calls) and all(unwrap(c) is None and plain(c) for c in calls)
@@ -1777,6 +1815,9 @@ def runs(cmd, progs, sock, env=None):
         if not words:
             continue
         head = os.path.basename(words[0])
+        # command -v and -V only look names up
+        if words[0] == "command" and words[1:2] in (["-v"], ["-V"]):
+            continue
         names = {os.path.basename(w) for w in words}
         if head in progs or (head in WRAP and names & progs):
             return True
@@ -1793,6 +1834,19 @@ plain = re.sub(r"[\\'\"]", "", cmd.replace("\\\n", ""))
 
 CONNECT = {"socat", "nc", "ncat", "netcat", "curl", "python", "python3", "node",
            "perl", "ruby", "php"}
+
+# Commands that can run a name or script handed to them as text
+RUNNERS = {"xargs", "parallel", "sh", "bash", "zsh", "dash", "ksh", "fish", "busybox",
+           "python", "python3", "perl", "ruby", "node", "php", "lua", "awk", "source", ".",
+           "env", "exec", "eval", "sudo", "timeout", "nohup", "setsid", "script"}
+
+def handed():
+    # host-exec named but never run plainly, with a runner that takes names
+    # from its input: maybe only a grep, so ask rather than refuse
+    heads = {os.path.basename(w[0].strip("'\"")) for w in
+             (g.split() for g in re.split(r"[;&|(){}\n]", cmd)) if w}
+    return ("host-exec" in plain and heads & RUNNERS and
+            not re.search(r"(?:^|[;&|\n]\s*)host-exec(?:\s|$)", cmd))
 
 def obfuscated():
     # Ways to reach the host that no plain command needs: refused, not asked.
@@ -1828,6 +1882,8 @@ if os.path.exists(RELAY + "host.sock") and (why := obfuscated()):
     decision = "deny"
     reason = (f"vibe: refused, {why}. Host access goes through a plain "
               "host-exec PROGRAM ARGS call, written out in the command.")
+elif os.path.exists(RELAY + "host.sock") and handed():
+    reason = "vibe: host-exec is named next to a command that could run it. Approve each call."
 elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.sock") or
                                               runs(plain, {"host-exec"}, "host.sock")):
     import host_allow as ha
