@@ -350,7 +350,8 @@ if [[ -d "$HOME/.claude-profiles" ]]; then
     | sudo tee /etc/opencode/opencode.json >/dev/null
 fi
 
-# Keep claude-agent to the latest-version aliases: no pinned versions, no haiku.
+# Keep claude-agent to the latest-version aliases, named by their ID: no
+# pinned versions, no haiku, no versioned display names.
 if [[ "${VIBE_AGENT:-}" == opencode ]]; then
   sudo mkdir -p /etc/opencode/plugins/vibe-claude-models
   sudo tee /etc/opencode/plugins/vibe-claude-models/index.js >/dev/null <<"EOF"
@@ -360,8 +361,10 @@ export default {
   async setup(ctx) {
     await ctx.model.transform((editor) => {
       editor.list()
-        .filter((m) => m.providerID === "claude-agent" && !keep.test(m.id))
-        .forEach((m) => editor.remove(m.providerID, m.id))
+        .filter((m) => m.providerID === "claude-agent")
+        .forEach((m) => keep.test(m.id)
+          ? editor.update(m.providerID, m.id, (draft) => { draft.name = m.id })
+          : editor.remove(m.providerID, m.id))
     })
   },
 }
