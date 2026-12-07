@@ -1796,6 +1796,9 @@ elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.soc
 # Checked even when host-exec passed: one command may chain both.
 if not reason and os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
+if reason and decision == "ask":
+    # The agent's own "always allow" saves a broad rule this gate overrides anyway
+    reason += " Choose allow once: always allow would not skip this check."
 if reason:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": decision,
