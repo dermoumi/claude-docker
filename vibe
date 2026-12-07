@@ -1429,7 +1429,7 @@ def plain(argv):
                 and not any(a.startswith("-") for a in argv[3:]))
     argv = unscoped(argv)
     return any(len(argv) >= len(r) and r[0] == argv[0] and
-               all(fnmatchcase(a, p) and (a == p or "$" not in a)
+               all(fnmatchcase(a, p) and (a == p or not any(c in a for c in "$*?["))
                    for a, p in zip(argv[1:], r[1:])) for r in RULES)
 
 # Wrappers that run a command elsewhere: in a pod, a container or over ssh.
@@ -1502,7 +1502,7 @@ def script(text, ssh=False, host=False, glob=False):
     segs.append(cur)
     out = []
     for seg in segs:
-        words, i = [], 0
+        words, i, expanded = [], 0, False
         while i < len(seg):
             kind, text, risky = seg[i]
             if kind == "fd" and text not in ("1", "2"):
@@ -1513,16 +1513,20 @@ def script(text, ssh=False, host=False, glob=False):
                     return None
                 i += 2
                 continue
-            if risky and not (glob and set(risky) <= set("*?[") and wildcard(text)) and not (
+            home = host and text.startswith("~/")
+            if risky and not (glob and set(risky) <= set("*?[") | ({"~"} if home else set())
+                              and wildcard(text)) and not (
                     host and set(risky) <= {"$", "~"} and expansion(text)):
                 return None
             if kind == "word":
                 words.append(text)
+                expanded = expanded or bool(risky)
             i += 1
         if not words:
             return None
-        # Scoping options drop a value, so an empty one would shift the rest
-        if any("$" in w for w in words) and os.path.basename(words[0]) in SCOPE:
+        # Scoping options drop a value, so an expansion that is empty or splits
+        # into several words would shift the rest
+        if expanded and os.path.basename(words[0]) in SCOPE:
             return None
         out.append(words)
     return out
@@ -1592,7 +1596,7 @@ def host_script(argv):
         return None
     if len(argv) != 3 or argv[1] != "-c":
         return []
-    return script(argv[2], host=True) or []
+    return script(argv[2], host=True, glob=True) or []
 
 def marked(marker, target):
     for r in RULES:
@@ -3230,9 +3234,9 @@ else
 fi
 
 if ((HOST_ON)); then
-  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Use it only for what cannot be done in this container, call it directly in a Bash call (never through scripts, xargs, eval, variables holding the name, or raw socket access: those are refused or need approval), and never edit the allowlist yourself; the user grows it by sending host-allow messages, which vibe handles."$'\n\n'
+  SYSTEM_PROMPT+="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Use it only for what cannot be done in this container: the project and its git repository are mounted here, so read and edit project files and run git (status, diff, log, commit, push) directly, never through host-exec. Call it directly in a Bash call (never through scripts, xargs, eval, variables holding the name, or raw socket access: those are refused or need approval), and never edit the allowlist yourself; the user grows it by sending host-allow messages, which vibe handles."$'\n\n'
   SYSTEM_PROMPT+="Calls on the user's allowlist run without a prompt; every other call waits for the user's approval. Read the allowlist with: cat ~/.vibe-allow/host-exec. A rule like 'kubectl get' allows any call whose leading words match (wildcards allowed); '!PROG PATTERN' refuses calls with a matching argument; namespace and context options (kubectl -n/--context, helm --kube-context, aws --profile/--region, systemctl --user) are ignored when matching. Shape calls so they match: put the subcommand right after the program and options after it (kubectl get pods -n x, not kubectl --request-timeout 5s get pods), and do filtering and saving in the container (host-exec kubectl get pods -o yaml | grep image | head, or > \$TMPFILE): pipes, redirects and variables are fine outside the host-exec words, but host-exec arguments must not contain \$VAR (even double-quoted), \$(...), backticks or unquoted globs. Keep a call that needs approval separate from allowlisted ones, so only it waits."$'\n\n'
-  SYSTEM_PROMPT+="For several host reads in one go, host-exec bash -c 'A; B | C' also runs unprompted when every command in it is allowlisted and it uses only ; && || |, \$NAME, \${NAME} or ~ at the start of a word (a path may follow), and redirects to /dev/null or 2>&1 (no globs, \$(...), other redirects, comments, newlines, \$ in kubectl, helm, aws or gcloud commands, or kubectl exec, docker exec or ssh inside). Rules marked @kubectl exec, @docker exec or @ssh HOST make allowlisted commands run unprompted inside pods, containers or those ssh hosts too: use kubectl exec POD -- CMD or -- sh -c 'A; B | C' (a glob or pipe meant for the pod must sit inside that sh -c, since bare ones are expanded in this container; globs allowed there, but not at the start of a word or in an option name; no {a,b}; no \$VAR; no -t/-it; docker compose exec needs -T) and ssh HOST CMD with only -p, -l and simple flags. With @kubectl dry-run, kubectl apply/create/delete/patch and other changes run unprompted when they carry --dry-run=server or --dry-run=client (with the =, right after the resource or a --name=value option, not after an option that takes a separate value; no --force, --prune or set env --list). sed is allowed only as sed -n N,Mp FILE. For multi-line scripts use host-exec bash -s <<'EOF' ... EOF, never a file, so the user sees what runs; that always needs approval."$'\n\n'
+  SYSTEM_PROMPT+="For several host reads in one go, host-exec bash -c 'A; B | C' also runs unprompted when every command in it is allowlisted and it uses only ; && || |, \$NAME, \${NAME} or ~ at the start of a word (a path may follow), redirects to /dev/null or 2>&1, and globs that neither start a word nor sit in an option name, like /usr/bin/foo* (no {a,b}, \$(...), other redirects, comments, newlines, \$, ~ or globs in kubectl, oc, helm, aws or gcloud commands, or kubectl exec, docker exec or ssh inside). Rules marked @kubectl exec, @docker exec or @ssh HOST make allowlisted commands run unprompted inside pods, containers or those ssh hosts too: use kubectl exec POD -- CMD or -- sh -c 'A; B | C' (a glob or pipe meant for the pod must sit inside that sh -c, since bare ones are expanded in this container; globs allowed there, but not at the start of a word or in an option name; no {a,b}; no \$VAR; no -t/-it; docker compose exec needs -T) and ssh HOST CMD with only -p, -l and simple flags. With @kubectl dry-run, kubectl apply/create/delete/patch and other changes run unprompted when they carry --dry-run=server or --dry-run=client (with the =, right after the resource or a --name=value option, not after an option that takes a separate value; no --force, --prune or set env --list). sed is allowed only as sed -n N,Mp FILE. For multi-line scripts use host-exec bash -s <<'EOF' ... EOF, never a file, so the user sees what runs; that always needs approval."$'\n\n'
 else
   SYSTEM_PROMPT+="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to restart ${TOOL} with -H."$'\n\n'
 fi
