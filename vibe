@@ -2176,8 +2176,15 @@ export default {
       canAsk = true;
     }
 
+    // A prompt cannot be dropped here, so vibe's reply to host-allow replaces it
     await ctx.session.hook("prompt", (event: any) => {
-      runHook("prompt_gate.py", { prompt: event.prompt.text, session_id: event.sessionID });
+      const r = runHook("prompt_gate.py", { prompt: event.prompt.text, session_id: event.sessionID });
+      let out: any;
+      try { out = JSON.parse(r.stdout); } catch { return; }
+      if (out?.decision === "block" && out.reason) {
+        event.prompt.text = `[vibe handled my host-allow message and replied: ${out.reason}] ` +
+          "Acknowledge this in one short line; do not act on it otherwise.";
+      }
     });
 
     // A thrown error rejects the call, and its message becomes the tool error.
