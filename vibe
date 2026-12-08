@@ -1717,6 +1717,8 @@ if m and os.environ.get("VIBE_AGENT"):
         msg = ("vibe: refused, markers are @kubectl exec, @oc exec, @docker exec, @podman exec, "
                "@docker compose exec, @docker-compose exec, @ssh or @ssht, plus an optional target "
                "pattern, or @kubectl dry-run and @oc dry-run.")
+    elif words[0].startswith("!") and len(words) < 2:
+        msg = "vibe: refused, a ! rule needs at least one argument pattern, like !PROG --flag*."
     else:
         try:
             if words not in ha.load():
@@ -1728,6 +1730,9 @@ if m and os.environ.get("VIBE_AGENT"):
             elif words[0].startswith("@"):
                 msg = (f"vibe: allowlisted commands now also run without asking through "
                        f"{shlex.join([words[0][1:]] + words[1:])} (~/.vibe/allow/host-exec on the host).")
+            elif words[0].startswith("!"):
+                msg = (f"vibe: host-exec now asks before running {words[0][1:]} with an argument matching "
+                       f"{shlex.join(words[1:])} (~/.vibe/allow/host-exec on the host).")
             else:
                 msg = f"vibe: host-exec {shlex.join(words)} ... now runs without asking (~/.vibe/allow/host-exec on the host)."
         except OSError as e:
