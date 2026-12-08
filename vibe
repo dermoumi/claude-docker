@@ -3256,7 +3256,7 @@ if [[ -n "$SYSTEM_PROMPT" ]] && ! ((IS_OC)); then
 fi
 
 
-# pi -c and opencode -c start a fresh session when there is none to continue
+# pi -c and a missing ocd session ID start a fresh session when there is none to continue
 if ((IS_PI)); then
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     "${EXEC[@]}" /entrypoint.sh pi "${TOOL_FLAGS[@]}" "${EXTRA_ARGS[@]}"
@@ -3266,11 +3266,23 @@ if ((IS_PI)); then
 elif ((IS_OC)); then
   OC_CAN_ASK=0
   [[ "$PERMISSION_MODE" == bypassPermissions ]] || OC_CAN_ASK=1
-  OC_CMD=(env "VIBE_SYSTEM_PROMPT=$SYSTEM_PROMPT" "VIBE_CAN_ASK=$OC_CAN_ASK" /entrypoint.sh opencode "${TOOL_FLAGS[@]}")
+  # The lookup may start the background server, so it gets the plugin's env too
+  OC_ENV=(env "VIBE_SYSTEM_PROMPT=$SYSTEM_PROMPT" "VIBE_CAN_ASK=$OC_CAN_ASK" /entrypoint.sh)
+  OC_CMD=("${OC_ENV[@]}" opencode "${TOOL_FLAGS[@]}")
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     "${EXEC[@]}" "${OC_CMD[@]}" "${EXTRA_ARGS[@]}"
   else
-    "${EXEC[@]}" "${OC_CMD[@]}" -c
+    # opencode -c opens a "dummy" session ID that fails validation, so resume by ID
+    OC_LAST=$(docker exec "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME" "${OC_ENV[@]}" python3 -c '
+import json, os, subprocess
+cwd = os.getcwd()
+out = subprocess.run(["opencode", "api", "session.list", "--param", "directory=" + cwd,
+    "--param", "parentID=null", "--param", "archived=false", "--param", "order=desc",
+    "--param", "limit=50"], capture_output=True, text=True).stdout
+print(next((s["id"] for s in json.loads(out)["data"] if s["location"]["directory"] == cwd), ""))
+' 2>/dev/null | tail -n1) || true
+    [[ "$OC_LAST" == ses_* ]] && OC_CMD+=(-s "$OC_LAST")
+    "${EXEC[@]}" "${OC_CMD[@]}"
   fi
 elif [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   "${EXEC[@]}" /entrypoint.sh claude "${TOOL_FLAGS[@]}" "${EXTRA_ARGS[@]}"
