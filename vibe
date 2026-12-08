@@ -2657,7 +2657,7 @@ if ((IS_PI)); then
 elif ((IS_OC)); then
   # One sqlite db holds every project's sessions, so they stay in the data dir
   mkdir -p "$AGENT_HOME" "$OC_DATA"
-  # A self-update would replace the binary the image installed
+  # A self-update would replace the binary the image installed; opus is the default model
   python3 - "$AGENT_HOME/opencode.json" <<'PY'
 import json, os, sys
 path = sys.argv[1]
@@ -2668,10 +2668,10 @@ except FileNotFoundError:
     data = {}
 except ValueError:
     sys.exit(0)
-if isinstance(data, dict) and data.get("update") != "disable":
-    data["update"] = "disable"
+new = {"model": "claude-agent/opus", **data, "update": "disable"} if isinstance(data, dict) else data
+if new != data:
     with open(path + ".tmp", "w") as f:
-        json.dump(data, f, indent=2)
+        json.dump(new, f, indent=2)
         f.write("\n")
     os.replace(path + ".tmp", path)
 PY
