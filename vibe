@@ -1186,6 +1186,53 @@ fi
 HOOKS_DIR="$AGENT_HOME/vibe-hooks"
 mkdir -p "$HOOKS_DIR"
 
+# Rewritten each run like the hooks; profiles mount this skills dir too
+mkdir -p "$DEFAULT_HOME/skills/sync"
+cat > "$DEFAULT_HOME/skills/sync/SKILL.md" <<'MD'
+---
+name: sync
+description: Pull the named branches' work into the current branch (main, normally) one after another, then bring every named branch up to the result, so they all match. Use when the user says "/sync <branch> [<branch>...]" or "pull changes from X and Y and sync them".
+argument-hint: <branch> [<branch> ...]
+---
+
+# /sync
+
+Runs on the current branch, normally main; "the current branch" below is that branch. Branch agents work in
+`.w/<branch>` worktrees.
+
+Running `/sync` is the user's approval for the fast-forwards and branch updates below: don't ask for "commit".
+Every check still has to pass first. Never push.
+
+If the project has its own merge procedure (a skill such as `/coordinate merge`, or steps in CLAUDE.md or
+AGENTS.md), use its checks and conflict rules in place of the defaults below.
+
+## 1. Pull each named branch, in the order given
+
+- Nothing new (`git rev-list --count <current>..<branch>` is 0): skip it and say so.
+- No `.w/<branch>` worktree, or uncommitted work in it: leave it, say why, carry on with the others.
+- Rebase it onto the current branch in its worktree: `git -C .w/<branch> rebase <current>`. A conflict whose
+  resolution isn't clear: `git -C .w/<branch> rebase --abort`, leave it, say why.
+- Run the project's tests and checks in the worktree (from its CLAUDE.md, AGENTS.md or README). Red: leave it.
+- `git merge --ff-only <branch>` on the current branch.
+
+A branch left out here is left out of step 2 too.
+
+## 2. Bring every named branch up to the result
+
+Each branch pulled or skipped in step 1, with no uncommitted work in its worktree:
+- behind only (the usual case after its own pull): `git -C .w/<branch> merge --ff-only <current>`;
+- it gained commits meanwhile: `git -C .w/<branch> rebase <current>`, then the tests again.
+- A branch whose agent is running isn't rebased under it: tell the user to ask that agent to sync itself.
+- A branch with no worktree is moved with `git branch -f <branch> <current>` only when it is an ancestor of the
+  current branch (nothing of its own would be lost); otherwise say so and leave it.
+
+## Report
+
+- What landed from each branch (one line per item), what was skipped and why.
+- Each branch's state after: matching the current branch, rebased (with its new commits), or left and why.
+- Anything each branch's agent should know next time it starts.
+MD
+
 # The user's host-exec allowlist, kept on the host in ~/.vibe/allow. The agent
 # can write it too, as it can the hooks: this saves prompts, it is not a wall.
 cat > "$HOOKS_DIR/host_allow.py" <<'PY'
