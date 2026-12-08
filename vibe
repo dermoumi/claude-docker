@@ -2176,14 +2176,6 @@ export default {
       canAsk = true;
     }
 
-    // vibe passes the per-container system prompt in the environment
-    const system = process.env.VIBE_SYSTEM_PROMPT;
-    if (system) {
-      await ctx.session.hook("context", (event: any) => {
-        event.system.push({ type: "text", text: system });
-      });
-    }
-
     await ctx.session.hook("prompt", (event: any) => {
       runHook("prompt_gate.py", { prompt: event.prompt.text, session_id: event.sessionID });
     });
@@ -3266,17 +3258,20 @@ if ((IS_PI)); then
 elif ((IS_OC)); then
   OC_CAN_ASK=0
   [[ "$PERMISSION_MODE" == bypassPermissions ]] || OC_CAN_ASK=1
-  # The lookup may start the background server, so it gets the plugin's env too
-  OC_ENV=(env "VIBE_SYSTEM_PROMPT=$SYSTEM_PROMPT" "VIBE_CAN_ASK=$OC_CAN_ASK" /entrypoint.sh)
-  OC_CMD=("${OC_ENV[@]}" opencode "${TOOL_FLAGS[@]}")
+  # claude-agent drops system text that plugins add, so the prompt goes in as an
+  # instructions file, one per run as concurrent sessions may differ in flags
+  OC_PROMPT_FILE="/tmp/vibe-system-$$.md"
+  docker exec -i "$CONTAINER_NAME" sh -c 'cat > "$1"' sh "$OC_PROMPT_FILE" <<<"$SYSTEM_PROMPT"
+  OC_CMD=(env "OPENCODE_CONFIG_CONTENT={\"instructions\":[\"$OC_PROMPT_FILE\"]}"
+    "VIBE_CAN_ASK=$OC_CAN_ASK" /entrypoint.sh opencode "${TOOL_FLAGS[@]}")
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     "${EXEC[@]}" "${OC_CMD[@]}" "${EXTRA_ARGS[@]}"
   else
     # opencode -c opens a "dummy" session ID that fails validation, so resume by ID
-    OC_LAST=$(docker exec "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME" "${OC_ENV[@]}" python3 -c '
+    OC_LAST=$(docker exec "${ENVS[@]}" -w "$WORKDIR" "$CONTAINER_NAME" /entrypoint.sh python3 -c '
 import json, os, subprocess
 cwd = os.getcwd()
-out = subprocess.run(["opencode", "api", "session.list", "--param", "directory=" + cwd,
+out = subprocess.run(["opencode", "api", "--standalone", "session.list", "--param", "directory=" + cwd,
     "--param", "parentID=null", "--param", "archived=false", "--param", "order=desc",
     "--param", "limit=50"], capture_output=True, text=True).stdout
 print(next((s["id"] for s in json.loads(out)["data"] if s["location"]["directory"] == cwd), ""))
@@ -3284,6 +3279,7 @@ print(next((s["id"] for s in json.loads(out)["data"] if s["location"]["directory
     [[ "$OC_LAST" == ses_* ]] && OC_CMD+=(-s "$OC_LAST")
     "${EXEC[@]}" "${OC_CMD[@]}"
   fi
+  docker exec "$CONTAINER_NAME" rm -f "$OC_PROMPT_FILE" 2>/dev/null || true
 elif [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   "${EXEC[@]}" /entrypoint.sh claude "${TOOL_FLAGS[@]}" "${EXTRA_ARGS[@]}"
 else
