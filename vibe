@@ -2837,6 +2837,29 @@ teardown_container() {
   TORN_DOWN=1
 }
 
+# Each docker exec is a session and has PPid 0 inside the container; PID 1 is
+# the sleep, and $$ is this check itself.
+IDLE_CHECK='for d in /proc/[0-9]*; do p=${d#/proc/}
+  [ "$p" = 1 ] || [ "$p" = $$ ] && continue
+  grep -q "^PPid:[[:space:]]*0$" "$d/status" 2>/dev/null && exit 1
+done; exit 0'
+STOP_PIDFILE="/tmp/.vibe-stop-${CONTAINER_NAME}"
+
+# Stop, not remove, once the last session leaves, without making this one wait.
+# Ignoring HUP keeps it alive when the terminal closes.
+stop_if_idle() {
+  (
+    trap '' HUP
+    docker exec "$CONTAINER_NAME" sh -c "$IDLE_CHECK" && docker stop -t 0 "$CONTAINER_NAME"
+    rm -f "$STOP_PIDFILE"
+  ) </dev/null &>/dev/null &
+  echo $! > "$STOP_PIDFILE"
+}
+
+wait_for_stop() {
+  while kill -0 "$(cat "$STOP_PIDFILE" 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
+}
+
 if ((BUILD)); then
   if ((NO_CACHE)); then
     build_image --no-cache
@@ -2874,6 +2897,8 @@ fi
 if [[ -n "$CLIP_CMD" ]]; then
   ENVS+=(-e "VIBE_CLIPBOARD=1" -e "DISPLAY=:99")
 fi
+
+wait_for_stop
 
 # The container outlives the session, so reuse it when it still fits. Mounts and
 # image are fixed at creation; ON_BUILD and the GPG keys only ever run once per
@@ -3146,8 +3171,12 @@ cleanup() {
   fi
   # The relay dir and FIFOs are mount sources, so they stay as long as the
   # container does: docker recreates a deleted one as root, undeletable.
-  if ((REMOVE_ON_EXIT)) && ! ((TORN_DOWN)); then
+  if ((TORN_DOWN)); then
+    :
+  elif ((REMOVE_ON_EXIT)); then
     teardown_container
+  else
+    stop_if_idle
   fi
 }
 trap cleanup EXIT
