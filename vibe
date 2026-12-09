@@ -1233,6 +1233,232 @@ Each branch pulled or skipped in step 1, with no uncommitted work in its worktre
 - Anything each branch's agent should know next time it starts.
 MD
 
+# Agents record new corrections in notes.md, which vibe never rewrites
+mkdir -p "$DEFAULT_HOME/skills/style"
+cat > "$DEFAULT_HOME/skills/style/SKILL.md" <<'MD'
+---
+name: style
+description: Review a diff against the owner's code style, plus the project's `.claude/style.md` when present: comment length, JSDoc shape, arrow bodies, extracting arguments to named variables, naming, file count. Use before reporting a step done, before proposing a commit message, and when reviewing someone else's diff.
+---
+
+# Code style
+
+The rules a linter **cannot** express. The project's linter and formatter enforce everything
+mechanical; this is the part the owner has corrected by hand, repeatedly. Quotes are dated.
+
+**Read `notes.md` in this skill's directory** when it exists: dated corrections not yet folded
+into this file. Where they disagree with this file, the notes win.
+
+**Read the project's `.claude/style.md` first** when it exists: its tooling, its extra rules,
+and its exceptions to these. Where the two disagree, the project file wins.
+
+**Run it over the DIFF, not the repo.** Fix violations in files you are already editing;
+sweeping is a separate task, and a sweep smuggled into an unrelated PR makes it unreviewable.
+
+Start with `git diff`, plus new files: they are missing from an unstaged diff, and that is
+exactly where one-line JSDocs hide.
+
+## 1. Comments: ONE line, and usually none
+
+Owner, 2026-08-24: *"most comments are 2 lines when they should be 1, and most of the time
+those comments are not even necessary. Comments should be dedicated mainly to exceptions and
+things the developer should be warned about. Not to describe what the following function
+does."*
+
+- **Two lines is a ceiling, not a target.** Default to one.
+- **A comment is a warning or an exception, never a description.** It earns its place only
+  when a reader would write the code differently by default and be wrong.
+- **Scar comments go.** "Not X because..." when nobody would reach for X defends a door
+  nobody was walking towards. Example: `// Not readonly: @types/node declares it mutable`.
+- Describe the code, not the refactor that produced it or its neighbours.
+- No restating the `it(...)` name, no describing a file's other cases, no second comment
+  under a block that already has one (owner, 2026-10-01: *"some comments are being super
+  obvious and unecessary"*).
+- No decorative comments, banners, ASCII art, em dashes or emoji.
+- **80 columns, JSDoc included** (owner, 2026-10-28), unless the project sets another
+  width. Formatters wrap code but never comments. Too long: shorten first, wrap only if
+  shortening costs meaning; a JSDoc whose one line wraps has two lines to justify.
+  Owner, 2026-10-28: a trimmed line that drops a detail ("clones from `withPlugin()` and the
+  like" to "`withPlugin()` clones") is worse; measure the original wording first, it often
+  fits.
+
+Width check, new and untracked files included:
+`git diff -U0 | grep -E '^\+\s*(//|/\*|\*)' | awk 'length > 81'` (81: the `+` prefix), and
+`grep -nE '^\s*(//|/\*|\*)' <new files> | awk -F: 'length($0) - length($1) - 1 > 80'`.
+
+### Never ambiguous
+
+Owner, 2026-10-29: *"This comment is so ambiguous"*, on:
+```yaml
+# Before the Worker, so a rerun still finds them; bound ids, never a name
+# prefix: ygoma-feat-* would match other branches.
+```
+Brevity never excuses a comment that needs the code to decode it.
+- **Name every subject.** No "it", "them", "this" whose noun is not in the same line.
+  "Before the Worker" what? Write the action: "Before the Worker delete".
+- **One idea per line.** No clauses packed with `;` or chained `:`; two ideas, two lines.
+- **Full phrases, not notes.** "bound ids, never a name prefix" lacks its verb: "By id, not
+  name prefix".
+- **Cause and effect explicit.** "so a rerun still finds them" hides why; say the mechanism:
+  "its bindings are how the databases are found".
+- **Cold-read test:** read the comment alone, without the code below it. A reader who cannot
+  say what it warns about gets a rewrite, even if it grows a few words.
+
+Fixed:
+```yaml
+# Before the Worker delete: its bindings are how the databases are found.
+# By id, not name prefix: ygoma-feat-* would also match ygoma-feat-x-*.
+```
+
+## 2. JSDoc: multi-line FORM, one-line CONTENT
+
+Owner, 2026-08-24: *"most of the jsdocs are unnecessarily verbose."*
+
+- **The form is always multi-line.** Never `/** Text. */` on one line:
+  ```ts
+  /**
+   * Text.
+   */
+  ```
+- **The content defaults to one line.** A second line must be a warning or a constraint
+  ("call this inside the handler, not at module scope"). Rationale goes in PROGRESS or the
+  commit message, not a tooltip.
+- **Public means the package's `exports` map**, not the `export` keyword. Internal symbols get
+  no JSDoc, just a `//` where the why is non-obvious.
+
+### Write it to be scanned, not read
+
+Owner, 2026-08-24: *"these descriptions sound more like a novel with a bunch of literary
+writing style than what a developer would like to read to instantly get what they do."*
+
+```ts
+/**
+ * Serves an app with the config's plugins wired in.
+ *
+ * @param config Defaults to `./app.config.ts`.
+ */
+```
+
+- Drop a `@param` that only restates the name and type. Keep it for a default, unit,
+  constraint or gotcha.
+- A `@param` says what the value IS or defaults to, never what happens to it.
+- No elliptical or figurative phrasing ("the app's own", "around it").
+- Drop code examples unless the signature genuinely misleads (owner: *"we can remove the code
+  example unless it's really complicated and necessary"*).
+- **Shortening must not cost meaning.** Owner, 2026-08-26: *"'Absent acts locally' doesn't
+  mean anything."* Keep a subject and a verb: *Omit to act locally*. Read the replacement
+  cold; a terse line that says nothing is worse than a long one.
+
+Form check, new files included: `git diff -U0 | grep -E '^\+\s*/\*\*.*\*/'`
+
+## 3. Arrow functions: braces once the body spans more than one line
+
+- **A named arrow (a declaration) always gets a block body and an explicit return**,
+  however short. This kills `(env) => ({ ... })`.
+  ```ts
+  const createKit = () => {
+    return databaseKit([{ binding: "DATABASE" }]);
+  };
+  ```
+- Exception: a **nullary** arrow whose whole body is an object literal of structure
+  (`init: () => ({ ... })`) stays concise until it has work to do before returning.
+- **An inline callback stays concise while it fits on one line**, and gets braces the moment
+  it wraps.
+
+Don't propose the linter's `arrow-body-style: "always"`: it also braces one-line callbacks.
+
+## 4. Extract an argument to a named variable when it reads better
+
+Owner, 2026-08-19: *"prefer extracting parameters to declared variables if it makes them more
+readable"*.
+
+```ts
+const message = `The "${name}" command is registered twice: ${kit.name}, ${taken}`;
+throw new Error(message);
+```
+
+- Trigger: a call that wraps because an argument is long. Error messages always.
+- A multi-line string concatenation becomes one template literal on the `const`.
+- **A call passed as an argument gets its own const, even when the line fits** (2026-10-17):
+  `const renderErrorPage = createErrorPageRenderer(handleRequest);` then
+  `register("renderErrorPage", renderErrorPage);`.
+- Skip it when the const adds more than it removes: a short accessor, a value under
+  assertion (`expect(await res.text())`), a name that only restates the call.
+
+## 5. Naming
+
+Owner, 2026-08-22: *"kitState() should be called getKitState(), kitState would be the name of a
+variable."*
+
+- **Functions start with a verb**: `get…` reads, `create…`/`build…` makes, `setup…`/`add…`/
+  `mount…` mutates its argument, `is…`/`has…` for predicates. Test helpers too.
+- Variables and types keep the noun: `const state = getKitState(kit)`.
+- **Callback parameters are words too** (owner, 2026-10-28): Kysely's `ExpressionBuilder`
+  is `builder`, not the docs' `eb`.
+- **A variable names what it holds, not what was done to it** (2026-08-26: *"i don't like
+  variables named 'declared', declared what?"*). Booleans: `hasConfig`, not `declared`.
+  Values: `configPath`, not `resolved`.
+- **A name must decode without reading its uses** (owner, 2026-11-03: *"runFrom runs from
+  what?"*, *"what's DatabaseRun.keep? and .progress?"*). Cold-read each new name: if
+  answering "what is it?" means reading the code that uses it, rename it. A preposition
+  needs its object (`runFrom`: from what?). A number names its unit (`targetCount`, not
+  `keep`). A bucket name (`progress`, `state`, `info`, `data`) needs a more specific word.
+- **Re-check shapes after a refactor.** A wrapper type or helper that only served the old
+  signature goes: `Progress` nested in `DatabaseRun` lost its reason once `runSteps` took
+  the whole run, so its fields moved up.
+
+## 6. A file has to earn its existence
+
+Owner, 2026-08-24: *"We have too many files, which goes against my principle of keeping things
+simple."* And 2026-08-26: *"sometimes agents make extra files just for one function, even if
+it has a single consumer."*
+
+Good reasons for a file: one arm of a platform seam; a distinct concept a reader looks for by
+name; the package's public entry; keeping platform-only code out of another platform's graph.
+"It is a separate function" is not one.
+
+| consumers | where it goes |
+|---|---|
+| one | inside that consumer's file |
+| two or three, one directory | the main one, or a `utils.ts` beside them |
+| several, across directories | its own file |
+| one, and the name adds nothing | inline at the call site |
+
+- Small unrelated helpers share one `utils.ts`, named for the module it serves.
+- A barrel re-exporting one thing is ceremony: one file instead.
+- Count first: a 4-line file with three consumers in three directories stays.
+
+## 7. Blank line after a declare-and-guard
+
+```ts
+const accessor = accessors.get(name);
+if (!accessor) return undefined;
+
+return accessor.open();
+```
+
+The one-line form is for guards that leave (`return`, `throw`, `continue`). An `if` that does
+work and falls through gets braces and a blank line after it, however short.
+
+## 8. Tests
+
+- `if (cond) return;` inside a case reports PASSED: use the runner's skip/run-if instead.
+
+## Don't
+
+- Sweep. Fix only what you are already editing.
+- Restyle verbatim-moved code; the diff stops reading as a move.
+- Treat a JSDoc block as exempt from re-reading.
+- Report "style checked" without looking at new, untracked files.
+
+## Refinement
+
+When the owner corrects a style point, add it in the same turn with the date, what was said
+and the reason: in `notes.md` in this skill's directory when it holds for any project (never
+edit this SKILL.md: vibe rewrites it on every launch), in the project's `.claude/style.md`
+when it depends on its tools or code.
+MD
+
 # The user's host-exec allowlist, kept on the host in ~/.vibe/allow. The agent
 # can write it too, as it can the hooks: this saves prompts, it is not a wall.
 cat > "$HOOKS_DIR/host_allow.py" <<'PY'
