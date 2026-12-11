@@ -89,7 +89,8 @@ Flags:${a_flag}
         -P S:T mounts it at T (absolute, or relative to /mount); append :rw
         to make it writable, as in -P S:rw or -P S:T:rw
   -q P  Query one-off: run prompt P non-interactively, print result to stdout.
-        No approval prompts: docker and host-exec run unapproved
+        P of - reads the prompt from stdin (claude gets it on stdin, so no
+        argument size limit). No approval prompts: docker and host-exec run unapproved
   -Q P  Like -q but isolated: only login credentials mounted, no sockets, and a
         throwaway container so it can run alongside an existing one
   -r    Remove the container on exit instead of keeping it for reuse
@@ -147,6 +148,24 @@ while getopts "abBdDe:gGhHL:pP:Q:q:rS:u:U:x" opt; do
   esac
 done
 shift $((OPTIND - 1))
+
+QUERY_STDIN=0
+if [[ "$QUERY_PROMPT" == "-" ]]; then
+  QUERY_STDIN=1
+  QUERY_PROMPT="$(cat)"
+  [[ -n "${QUERY_PROMPT//[[:space:]]/}" ]] || { echo "Error: empty prompt on stdin" >&2; exit 1; }
+fi
+# A piped prompt reaches claude on stdin, which avoids the argv size limit
+CLAUDE_QUERY=(claude -p --dangerously-skip-permissions)
+QUERY_STDIN_FLAG=()
+if ((QUERY_STDIN)); then
+  QUERY_STDIN_FLAG=(-i)
+else
+  CLAUDE_QUERY+=("$QUERY_PROMPT")
+fi
+claude_query_input() {
+  if ((QUERY_STDIN)); then exec <<<"$QUERY_PROMPT"; else exec </dev/null; fi
+}
 
 # -d and -H gate on approval prompts; ocd's default --auto cannot ask
 if ((IS_OC)) && ((DOCKER_ON || HOST_ON)); then
@@ -450,15 +469,15 @@ if [[ -n "${WORKDIR:-}" ]]; then
 fi
 
 if [[ -n "${ON_BUILD:-}" && ! -f /tmp/.on_build_done ]]; then
-  eval "$ON_BUILD"
+  eval "$ON_BUILD" </dev/null
   touch /tmp/.on_build_done
 fi
 
 if [[ ! -f /tmp/.graphify_installed ]]; then
   if [[ "${VIBE_AGENT:-claude}" == claude ]]; then
-    graphify install &>/dev/null || true
+    graphify install &>/dev/null </dev/null || true
   else
-    graphify install --platform "$VIBE_AGENT" &>/dev/null || true
+    graphify install --platform "$VIBE_AGENT" &>/dev/null </dev/null || true
   fi
   touch /tmp/.graphify_installed
 fi
@@ -889,10 +908,11 @@ if ((ISOLATED)); then
       "$IMAGE_NAME" opencode run --standalone --auto --archived "$QUERY_PROMPT" < /dev/null
   fi
   [[ -f "$CLAUDE_JSON" ]] || echo '{}' > "$CLAUDE_JSON"
-  exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
+  claude_query_input
+  exec docker run --rm "${QUERY_STDIN_FLAG[@]}" -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
     -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
     -v "${AGENT_HOME}:${AGENT_MOUNT}" \
-    "$IMAGE_NAME" claude -p "$QUERY_PROMPT" --dangerously-skip-permissions < /dev/null
+    "$IMAGE_NAME" "${CLAUDE_QUERY[@]}"
 fi
 
 # Split positional args at -- separator
@@ -3460,7 +3480,7 @@ trap cleanup EXIT
 # Query mode drops -it so no TTY bytes leak into piped stdout and claude -p
 # doesn't sit waiting on an open stdin.
 if ((QUERY)); then
-  EXEC=(docker exec "${ENVS[@]}" -e VIBE_QUERY=1 -w "$WORKDIR" "$CONTAINER_NAME")
+  EXEC=(docker exec "${QUERY_STDIN_FLAG[@]}" "${ENVS[@]}" -e VIBE_QUERY=1 -w "$WORKDIR" "$CONTAINER_NAME")
 else
   # Detach keys cannot be disabled: an empty value falls back to docker's default
   # Ctrl+P,Ctrl+Q escape, which buffers Ctrl+P. Retarget it at unused bytes instead.
@@ -3480,7 +3500,8 @@ if ((QUERY)); then
   elif ((IS_OC)); then
     "${EXEC[@]}" /entrypoint.sh opencode run --standalone --auto "$QUERY_PROMPT" < /dev/null
   else
-    "${EXEC[@]}" /entrypoint.sh claude -p "$QUERY_PROMPT" --dangerously-skip-permissions < /dev/null
+    claude_query_input
+    "${EXEC[@]}" /entrypoint.sh "${CLAUDE_QUERY[@]}"
   fi
   exit 0
 fi
