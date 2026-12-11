@@ -2671,8 +2671,10 @@ except Exception:
 root = os.environ["VIBE_HOST_ROOT"]
 if not (cwd == root or cwd.startswith(root + "/")) or not os.path.isdir(cwd):
     cwd = os.environ["VIBE_HOST_WORKDIR"]
+# New session: no controlling tty, so prompts (ssh host keys, sudo) fail
+# instead of writing to and reading from the user's terminal under the TUI.
 try:
-    rc = subprocess.run(argv, cwd=cwd, stdin=0, stdout=1,
+    rc = subprocess.run(argv, cwd=cwd, stdin=0, stdout=1, start_new_session=True,
                         stderr=subprocess.STDOUT).returncode
 except FileNotFoundError:
     finish(f"host-exec: {argv[0]}: command not found\n", 127)
