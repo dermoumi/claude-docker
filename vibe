@@ -1498,12 +1498,16 @@ REFUSED = {"sudo", "doas", "env", "nice", "nohup", "exec", "command", "builtin",
            "bash", "sh", "zsh", "dash", "ksh", "fish", "busybox", "python",
            "python3", "perl", "ruby", "node", "awk", "lua", "php", "host-exec"}
 
+# Rules the user granted with "allow always", gone when ocd exits
+SESSION = []
+
 def load():
     try:
         with open(FILE) as f:
-            return [shlex.split(l) for l in f if l.strip()]
+            rules = [shlex.split(l) for l in f if l.strip()]
     except (OSError, ValueError):
-        return []
+        rules = []
+    return rules + SESSION
 
 HOSTISH = ("host-exec", "host.sock", "agent-relay")
 # Commands that may name the host-exec script without running it
@@ -1979,6 +1983,27 @@ def suggestions(argv):
     if len(argv) > 1 and not argv[1].startswith("-"):
         out.insert(0, argv[:2])
     return [shlex.join(p) for p in out if not blanket(p)]
+
+def invalid(words):
+    # Why a rule may not be saved, else None
+    if os.path.basename(words[0]) in REFUSED or blanket(words):
+        return f"'{shlex.join(words)}' would allow any command"
+    if words[0].startswith("@") and not any(
+            [words[0][1:]] + words[1:len(m)] == m and
+            len(words) <= len(m) + (m[-1] != "dry-run") for m in MARKERS):
+        return ("markers are @kubectl exec, @oc exec, @docker exec, @podman exec, "
+                "@docker compose exec, @docker-compose exec, @ssh or @ssht, plus an optional target "
+                "pattern, or @kubectl dry-run and @oc dry-run")
+    if words[0].startswith("!") and len(words) < 2:
+        return "a ! rule needs at least one argument pattern, like !PROG --flag*"
+    return None
+
+def narrow(rule):
+    # One click may grant a marker or a PROG SUBCOMMAND rule: never a bare
+    # program, a path the agent can edit, or a pattern the agent wrote
+    w = shlex.split(rule)
+    return w[0].startswith("@") or (len(w) >= 2 and "/" not in w[0] and
+                                    not any(c in a for a in w for c in "*?["))
 PY
 
 cat > "$HOOKS_DIR/prompt_gate.py" <<'PY'
@@ -2006,16 +2031,8 @@ if m and os.environ.get("VIBE_AGENT"):
     elif not words:
         rules = [shlex.join(p) for p in ha.load()]
         msg = "vibe: host-exec runs these unprompted: " + (", ".join(rules) or "nothing yet")
-    elif os.path.basename(words[0]) in ha.REFUSED or ha.blanket(words):
-        msg = f"vibe: refused, '{shlex.join(words)}' would allow any command."
-    elif words[0].startswith("@") and not any(
-            [words[0][1:]] + words[1:len(m)] == m and
-            len(words) <= len(m) + (m[-1] != "dry-run") for m in ha.MARKERS):
-        msg = ("vibe: refused, markers are @kubectl exec, @oc exec, @docker exec, @podman exec, "
-               "@docker compose exec, @docker-compose exec, @ssh or @ssht, plus an optional target "
-               "pattern, or @kubectl dry-run and @oc dry-run.")
-    elif words[0].startswith("!") and len(words) < 2:
-        msg = "vibe: refused, a ! rule needs at least one argument pattern, like !PROG --flag*."
+    elif why := ha.invalid(words):
+        msg = f"vibe: refused, {why}."
     else:
         try:
             if words not in ha.load():
@@ -2134,6 +2151,9 @@ try:
 except Exception:
     sys.exit(0)
 cmd = (data.get("tool_input") or {}).get("command") or ""
+# Only the OpenCode plugin sends these; it names the rule "allow always" adds
+SESSIONED = isinstance(data.get("session_rules"), list)
+always = None
 DOCKER = {"docker", "docker-compose", "podman", "nerdctl"}
 # Runners whose arguments hold a command; for these any gated word counts
 WRAP = {"sudo", "doas", "env", "nice", "nohup", "exec", "command", "builtin",
@@ -2230,7 +2250,14 @@ elif os.path.exists(RELAY + "host.sock") and handed():
     reason = "vibe: host-exec is named next to a command that could run it. Approve each call."
 elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.sock") or
                                               runs(plain, {"host-exec"}, "host.sock")):
-    import host_allow as ha
+    import host_allow as ha, shlex
+    for r in data.get("session_rules") if SESSIONED else []:
+        try:
+            w = shlex.split(r) if isinstance(r, str) else []
+        except ValueError:
+            continue
+        if w and not ha.invalid(w):
+            ha.SESSION.append(w)
     calls = ha.host_calls(cmd)
     denied = [a for a in calls if not ha.allowed(a)] if calls else None
     if denied != []:
@@ -2241,18 +2268,23 @@ elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.soc
                 f'"host-allow {t}"' for t in tips) + "."
             if ha.unwrap(denied[0]) and not tips[0].startswith("@"):
                 reason += " That rule also applies on the host itself."
+            if SESSIONED and ha.narrow(tips[0]):
+                always = tips[0]
         else:
             reason += " Approve each call."
 # Checked even when host-exec passed: one command may chain both.
 if not reason and os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
-if reason and decision == "ask":
+if reason and decision == "ask" and not SESSIONED:
     # The agent's own "always allow" saves a broad rule this gate overrides anyway
     reason += " Choose allow once: always allow would not skip this check."
 if reason:
-    print(json.dumps({"hookSpecificOutput": {
+    out = {"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": decision,
-        "permissionDecisionReason": reason}}))
+        "permissionDecisionReason": reason}}
+    if SESSIONED:
+        out["vibeAllow"] = always
+    print(json.dumps(out))
 sys.exit(0)
 PY
 
@@ -2456,29 +2488,66 @@ function runHook(name: string, payload: object) {
   });
 }
 
-function gate(command: string): { deny: boolean; reason: string } | undefined {
+// Host-exec rules granted with "allow always", kept in memory so they end with ocd
+const sessionRules: string[] = [];
+const pending = new Map<string, { sessionID: string; rules: string[] }>();
+
+type Gate = { deny: boolean; reason: string; rule?: string };
+
+function gate(command: string): Gate | undefined {
   try {
-    const out = JSON.parse(runHook("gate.py", { tool_input: { command } }).stdout).hookSpecificOutput;
-    return out?.permissionDecisionReason &&
-      { deny: out.permissionDecision === "deny", reason: out.permissionDecisionReason };
+    const out = JSON.parse(runHook("gate.py", { tool_input: { command }, session_rules: sessionRules }).stdout);
+    const h = out.hookSpecificOutput;
+    return h?.permissionDecisionReason &&
+      { deny: h.permissionDecision === "deny", reason: h.permissionDecisionReason, rule: out.vibeAllow ?? undefined };
   } catch { return undefined; }
+}
+
+// One verdict for a prompt; "allow always" grants rules only if every gated command has one
+function review(resources: string[]) {
+  const gs = resources.map(gate).filter(Boolean) as Gate[];
+  if (!gs.length) return undefined;
+  const d = gs.find((g) => g.deny);
+  if (d) return { deny: true, message: d.reason, rules: [] as string[] };
+  const rules = gs.every((g) => g.rule) ? [...new Set(gs.map((g) => g.rule!))] : [];
+  const tail = rules.length
+    ? ` Allow always runs any call starting with ${rules.map((r) => `"${r}"`).join(", ")} without asking until ocd exits.`
+    : " Choose allow once: always allow would not skip this check.";
+  return { deny: false, message: gs[0].reason + tail, rules };
 }
 
 export default {
   id: "vibe-guard",
   async setup(ctx: any) {
     let canAsk = false;
+    const stop = new AbortController();
     if (process.env.VIBE_CAN_ASK === "1" && typeof ctx.permission?.hook === "function") {
       await ctx.permission.hook("evaluate", (event: any) => {
         if (event.action !== "shell") return;
-        const gs = (event.resources ?? []).map((c: string) => gate(c)).filter(Boolean);
-        const g = gs.find((x: any) => x.deny) ?? gs[0];
-        if (g && event.effect !== "deny") {
-          event.effect = g.deny ? "deny" : "ask";
-          event.message = g.reason;
+        const r = review(event.resources ?? []);
+        if (r && event.effect !== "deny") {
+          event.effect = r.deny ? "deny" : "ask";
+          event.message = r.message;
         }
       });
       canAsk = true;
+      void (async () => {
+        const types = ["permission.asked", "permission.replied"];
+        for await (const e of ctx.event.subscribe({ types, signal: stop.signal }) as AsyncIterable<any>) {
+          if (e.type === "permission.asked") {
+            const r = e.data.action === "shell" && review(e.data.resources ?? []);
+            if (r && r.rules.length) pending.set(e.data.id, { sessionID: e.data.sessionID, rules: r.rules });
+            continue;
+          }
+          const { sessionID, requestID, reply } = e.data;
+          const p = pending.get(requestID);
+          pending.delete(requestID);
+          if (reply !== "always") continue;
+          // An always reply may settle the session's other prompts too: only the one clicked counts
+          for (const [id, q] of pending) if (q.sessionID === sessionID) pending.delete(id);
+          for (const rule of p?.rules ?? []) if (!sessionRules.includes(rule)) sessionRules.push(rule);
+        }
+      })().catch(() => {});
     }
 
     // A prompt cannot be dropped here, so vibe's reply to host-allow replaces it
@@ -2524,6 +2593,7 @@ export default {
       const parts = Array.isArray(prev) && prev.length ? [...prev] : [{ type: "text", text }];
       event.result.content = [...parts, { type: "text", text: note }];
     });
+    return () => stop.abort();
   },
 };
 TS
