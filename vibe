@@ -713,6 +713,10 @@ while True:
         ev = d.next_event()
     except Exception:
         break
+    # ocd copying text steals the selection; reclaim it or reads find no owner.
+    if ev.type == X.SelectionClear:
+        own()
+        continue
     if ev.type != X.SelectionRequest:
         continue
     try:
