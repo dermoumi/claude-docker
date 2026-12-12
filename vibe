@@ -1959,7 +1959,13 @@ def blanket(words):
             return True
         group = fnmatchcase("compose", rest[0]) or fnmatchcase("container", rest[0])
         return group and (len(rest) < 2 or fnmatchcase("exec", rest[1]))
+    if prog in RUNS:
+        return not rest or any(fnmatchcase(s, rest[0]) for s in RUNS[prog])
     return False
+
+# Subcommands that run whatever command follows them
+RUNS = {"direnv": ["exec"], "mise": ["exec", "x"], "asdf": ["exec"], "uv": ["run"],
+        "poetry": ["run"], "pipenv": ["run"], "nix": ["develop", "shell", "run"]}
 
 def suggestions(argv):
     if dry_run(argv) and not marked([argv[0], "dry-run"], ""):
@@ -2004,6 +2010,25 @@ def narrow(rule):
     w = shlex.split(rule)
     return w[0].startswith("@") or (len(w) >= 2 and "/" not in w[0] and
                                     not any(c in a for a in w for c in "*?["))
+
+def grants(calls):
+    # The narrow rules that, added together, let every call run; else None,
+    # so "allow always" never promises a rule that would still leave it asking
+    added, before = [], list(SESSION)
+    try:
+        for _ in range(4):
+            bad = [a for a in calls or [] if not allowed(a)]
+            if not bad:
+                return added or None
+            tips = suggestions(bad[0])
+            w = shlex.split(tips[0]) if tips else None
+            if not w or not narrow(tips[0]) or invalid(w) or w in SESSION:
+                return None
+            SESSION.append(w)
+            added.append(tips[0])
+        return None
+    finally:
+        SESSION[:] = before
 PY
 
 cat > "$HOOKS_DIR/prompt_gate.py" <<'PY'
@@ -2268,8 +2293,8 @@ elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.soc
                 f'"host-allow {t}"' for t in tips) + "."
             if ha.unwrap(denied[0]) and not tips[0].startswith("@"):
                 reason += " That rule also applies on the host itself."
-            if SESSIONED and ha.narrow(tips[0]):
-                always = tips[0]
+            if SESSIONED:
+                always = ha.grants(calls)
         else:
             reason += " Approve each call."
 # Checked even when host-exec passed: one command may chain both.
@@ -2492,14 +2517,14 @@ function runHook(name: string, payload: object) {
 const sessionRules: string[] = [];
 const pending = new Map<string, { sessionID: string; rules: string[] }>();
 
-type Gate = { deny: boolean; reason: string; rule?: string };
+type Gate = { deny: boolean; reason: string; rules?: string[] };
 
 function gate(command: string): Gate | undefined {
   try {
     const out = JSON.parse(runHook("gate.py", { tool_input: { command }, session_rules: sessionRules }).stdout);
     const h = out.hookSpecificOutput;
     return h?.permissionDecisionReason &&
-      { deny: h.permissionDecision === "deny", reason: h.permissionDecisionReason, rule: out.vibeAllow ?? undefined };
+      { deny: h.permissionDecision === "deny", reason: h.permissionDecisionReason, rules: out.vibeAllow ?? undefined };
   } catch { return undefined; }
 }
 
@@ -2509,9 +2534,9 @@ function review(resources: string[]) {
   if (!gs.length) return undefined;
   const d = gs.find((g) => g.deny);
   if (d) return { deny: true, message: d.reason, rules: [] as string[] };
-  const rules = gs.every((g) => g.rule) ? [...new Set(gs.map((g) => g.rule!))] : [];
+  const rules = gs.every((g) => g.rules?.length) ? [...new Set(gs.flatMap((g) => g.rules!))] : [];
   const tail = rules.length
-    ? ` Allow always runs any call starting with ${rules.map((r) => `"${r}"`).join(", ")} without asking until ocd exits.`
+    ? ` Allow always adds ${rules.map((r) => `"host-allow ${r}"`).join(" and ")} until ocd exits.`
     : " Choose allow once: always allow would not skip this check.";
   return { deny: false, message: gs[0].reason + tail, rules };
 }
