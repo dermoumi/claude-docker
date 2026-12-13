@@ -1483,8 +1483,8 @@ edit this SKILL.md: vibe rewrites it on every launch), in the project's `.claude
 when it depends on its tools or code.
 MD
 
-# The user's host-exec allowlist, kept on the host in ~/.vibe/allow. The agent
-# can write it too, as it can the hooks: this saves prompts, it is not a wall.
+# The user's host-exec allowlist, kept on the host in ~/.vibe/allow. gate.py refuses
+# plain writes to it and the hooks, but a script could still: it is not a wall.
 cat > "$HOOKS_DIR/host_allow.py" <<'PY'
 import os, re, shlex
 from fnmatch import fnmatchcase
@@ -2267,7 +2267,57 @@ def obfuscated():
             return "the command name is computed at run time"
     return None
 
-if os.path.exists(RELAY + "host.sock") and (why := obfuscated()):
+AGENTS = {"opencode", "claude", "pi"}
+CLIENTS = CONNECT | AGENTS | {"wget", "http", "xh"}
+# Launchers that start a named program, like WRAP heads do
+LAUNCH = WRAP | {"npx", "bunx", "uvx", "pnpm", "yarn", "bun", "uv", "direnv", "mise", "asdf",
+                 "poetry", "pipenv", "nix"}
+# The allowlist, the hooks and the plugins that run them, written as paths
+GUARDED = re.compile(r"\.vibe-allow|/vibe-hooks\b|vibe-hooks/|/vibe-guard\.ts")
+READ_OK = SOCK_OK | {"cat", "head", "tail", "less", "wc", "diff", "cmp", "md5sum", "sha256sum",
+                     "cut", "nl", "jq"}
+
+def segments(text):
+    for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", text):
+        words = [w.strip("'\"\\") for w in seg.split()]
+        words = [w for w in words if w]
+        while words and (words[0] in KEYWORDS or re.match(r"\w+=", words[0])):
+            words.pop(0)
+        if words:
+            yield [os.path.basename(words[0])] + words[1:]
+
+def tampering():
+    # The agent changing what guards it, or approving itself: (decision, why)
+    if GUARDED.search(plain):
+        if ">" in re.sub(r"\d*>&\d|\d*>>?\s*/dev/null|[-=]>", "", cmd):
+            return "deny", "the allowlist and vibe's guards change only through host-allow and vibe itself"
+        if any(w[0] not in READ_OK for w in segments(plain)):
+            return "ask", "this may change the allowlist or vibe's guards"
+    # Matched over the whole text, so test hooks with payload files, not echoed JSON
+    for w in segments(plain):
+        if (w[0] in CLIENTS and re.search(r"permission", plain, re.I)
+                and re.search(r"reply|decision", plain, re.I)):
+            return "deny", "it would answer a permission prompt itself"
+    for w in segments(plain):
+        names = {os.path.basename(x) for x in w}
+        if (w[0] in AGENTS and w[1:] not in (["--version"], ["-v"], ["--help"], ["-h"])) or (
+                w[0] in LAUNCH and names & AGENTS):
+            return "ask", "a nested agent can run host commands without asking"
+    return None
+
+RELAYED = os.path.exists(RELAY + "host.sock") or os.path.exists(RELAY + "docker.sock")
+tool = data.get("tool_input") or {}
+# A patch names its files in header lines; its hunks may mention anything
+patch = str(tool.get("patch") or "")
+heads = re.findall(r"^(?:\*\*\* (?:Update|Add|Delete) File:|\*\*\* Move to:|\+\+\+|---) (.*)$", patch, re.M)
+path = "" if cmd else "\n".join([str(tool.get("file_path") or tool.get("path") or "")] + heads)
+if RELAYED and GUARDED.search(path):
+    decision = "deny"
+    reason = "vibe: refused, the allowlist and vibe's guards change only through host-allow and vibe itself."
+elif RELAYED and (t := tampering()):
+    decision = t[0]
+    reason = f"vibe: refused, {t[1]}." if t[0] == "deny" else f"vibe: {t[1]}. Approve each call."
+elif os.path.exists(RELAY + "host.sock") and (why := obfuscated()):
     decision = "deny"
     reason = (f"vibe: refused, {why}. Host access goes through a plain "
               "host-exec PROGRAM ARGS call, written out in the command.")
@@ -2457,6 +2507,13 @@ export default function (pi: any) {
   });
 
   pi.on("tool_call", async (event: any, ctx: any) => {
+    if (["edit", "write"].includes(event.toolName)) {
+      const r = hook("gate.py", { tool_input: { file_path: event.input.path } });
+      let out: any;
+      try { out = JSON.parse(r.stdout).hookSpecificOutput; } catch { return; }
+      if (out?.permissionDecision === "deny") return { block: true, reason: out.permissionDecisionReason };
+      return;
+    }
     if (event.toolName !== "bash") return;
     const r = hook("commit_guard.py", {
       tool_input: { command: event.input.command },
@@ -2589,6 +2646,14 @@ export default {
 
     // A thrown error rejects the call, and its message becomes the tool error.
     await ctx.tool.hook("execute.before", (event: any) => {
+      if (["edit", "write", "patch", "apply_patch"].includes(event.tool)) {
+        const { path, patch, patchText } = event.input ?? {};
+        const r = runHook("gate.py", { tool_input: { file_path: path, patch: patch ?? patchText } });
+        let out: any;
+        try { out = JSON.parse(r.stdout).hookSpecificOutput; } catch { return; }
+        if (out?.permissionDecision === "deny") throw new Error(out.permissionDecisionReason);
+        return;
+      }
       if (event.tool !== "shell") return;
       const r = runHook("commit_guard.py", {
         tool_input: { command: event.input?.command },
@@ -2668,6 +2733,7 @@ vibe = {
     "UserPromptSubmit": [{"hooks": [cmd("prompt_gate.py")]}],
     "PreToolUse": [
         {"matcher": "Bash", "hooks": [cmd("commit_guard.py"), cmd("gate.py")]},
+        {"matcher": "Edit|Write|MultiEdit", "hooks": [cmd("gate.py")]},
     ],
     "PostToolUse": [
         {"matcher": "Edit|Write|MultiEdit", "hooks": [cmd("comment_guard.py")]},
