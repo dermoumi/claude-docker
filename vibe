@@ -2499,7 +2499,8 @@ export default function (pi: any) {
 TS
 elif ((IS_OC)); then
 mkdir -p "$AGENT_HOME/plugins"
-cat > "$AGENT_HOME/plugins/vibe-guard.ts" <<'TS'
+OC_PLUGIN_TMP="$(mktemp "$AGENT_HOME/.vibe-guard.XXXXXX")"
+cat > "$OC_PLUGIN_TMP" <<'TS'
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2622,6 +2623,13 @@ export default {
   },
 };
 TS
+# Running servers reload a rewritten plugin, which drops their "allow always" rules
+if cmp -s "$OC_PLUGIN_TMP" "$AGENT_HOME/plugins/vibe-guard.ts"; then
+  rm -f "$OC_PLUGIN_TMP"
+else
+  chmod 644 "$OC_PLUGIN_TMP"
+  mv "$OC_PLUGIN_TMP" "$AGENT_HOME/plugins/vibe-guard.ts"
+fi
 else
 VIBE_DIR="$VIBE_DIR" AGENT_HOME="$AGENT_HOME" python3 - <<'PY'
 import json, os, sys
