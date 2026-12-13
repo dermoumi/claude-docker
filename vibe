@@ -772,7 +772,7 @@ RUN apt-get update -y \
   && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends \
     curl build-essential git sudo openssh-client gnupg python3 python3-dev iproute2 socat \
-    libxcb1 xvfb python3-xlib \
+    libxcb1 xvfb python3-xlib ripgrep unzip \
   && rm -rf /var/lib/apt/lists/*
 
 # pi needs a newer Node than Debian ships
@@ -783,7 +783,7 @@ RUN if [ "$AGENT" = pi ]; then \
       && apt-get install -y --no-install-recommends ca-certificates \
       && curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
       && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh \
-      && apt-get install -y --no-install-recommends nodejs ripgrep; \
+      && apt-get install -y --no-install-recommends nodejs; \
     else \
       apt-get update -y && apt-get install -y --no-install-recommends nodejs npm; \
     fi \
@@ -803,6 +803,16 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && apt-get update -y \
   && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
+
+RUN arch="$(dpkg --print-architecture)" \
+  && k8s="$(curl -fsSL https://dl.k8s.io/release/stable.txt)" \
+  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$k8s/bin/linux/$arch/kubectl" \
+  && curl -fsSLo /usr/local/bin/argocd \
+    "https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-$arch" \
+  && chmod +x /usr/local/bin/kubectl /usr/local/bin/argocd \
+  && curl -fsSLo /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" \
+  && unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install \
+  && rm -rf /tmp/awscli.zip /tmp/aws
 
 ENV USER=dev
 ENV GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no"
