@@ -62,7 +62,10 @@ usage() {
         ~/.vibe/pi-profiles/P instead of ~/.pi/agent"
   ((IS_OC)) && a_flag="
   -a    Ask as OpenCode's permission rules say instead of auto-approving
-        (implied by -d and -H)" \
+        (implied by -d and -H)
+  --serve
+        Serve the web UI for directory (default: the current one) on port
+        4096 from a container restarted with the machine; with -x, stop it" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
         ~/.vibe/opencode-profiles/P instead of ~/.config/opencode and ~/.local/share/opencode"
   cat <<EOF
@@ -119,6 +122,26 @@ add_mount() {
   MOUNT_TARGETS+=("$target")
   MOUNT_MODES+=("$mode")
 }
+
+# getopts has no long options, so --serve is taken out before it runs
+SERVE=0
+_args=()
+while (($#)); do
+  if [[ "$1" == -- ]]; then
+    _args+=("$@")
+    break
+  elif [[ "$1" == --serve ]]; then
+    SERVE=1
+  else
+    _args+=("$1")
+  fi
+  shift
+done
+set -- "${_args[@]}"
+if ((SERVE && !IS_OC)); then
+  echo "Error: --serve is only available as ocd" >&2
+  exit 1
+fi
 
 # Parse flags
 while getopts "abBdDe:gGhHL:pP:Q:q:rS:u:U:x" opt; do
@@ -927,6 +950,27 @@ if ((ISOLATED)); then
     -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
     -v "${AGENT_HOME}:${AGENT_MOUNT}" \
     "$IMAGE_NAME" "${CLAUDE_QUERY[@]}"
+fi
+
+SERVE_NAME="${TOOL}-serve${PROFILE:+-$PROFILE}"
+if ((SERVE && DOWN)); then
+  docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
+  echo "$TOOL: stopped $SERVE_NAME" >&2
+  exit 0
+fi
+# The config writing below also sets up a project, so give it a throwaway one
+if ((SERVE)); then
+  SERVE_WORKSPACE="$(realpath -- "${1:-$PWD}")"
+  if [[ ! -d "$SERVE_WORKSPACE" ]]; then
+    echo "Error: '$SERVE_WORKSPACE' is not a directory" >&2
+    exit 1
+  fi
+  if ((BUILD)) || ! docker image inspect "$IMAGE_NAME" &>/dev/null; then
+    if ((NO_CACHE)); then build_image --no-cache; else build_image; fi
+  fi
+  SERVE_PROJECT="$(mktemp -d)"
+  trap 'rm -rf "$SERVE_PROJECT"' EXIT
+  set -- "$SERVE_PROJECT"
 fi
 
 # Split positional args at -- separator
@@ -2930,6 +2974,25 @@ export default {
   },
 };
 TS
+# A self-update would replace the binary the image installed; opus is the default model
+python3 - "$AGENT_HOME/opencode.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {}
+except ValueError:
+    sys.exit(0)
+defaults = {"model": "claude-agent/opus", "worktree": {"directory": ".w"}}
+new = {**defaults, **data, "update": "disable"} if isinstance(data, dict) else data
+if new != data:
+    with open(path + ".tmp", "w") as f:
+        json.dump(new, f, indent=2)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+PY
 else
 VIBE_DIR="$VIBE_DIR" AGENT_HOME="$AGENT_HOME" python3 - <<'PY'
 import json, os, sys
@@ -3012,6 +3075,79 @@ if os.path.exists(old):
         else:
             os.remove(old)
 PY
+fi
+
+MEMORY_NOTE="Memory is shared across concurrent sessions: agents in other worktrees or parallel sessions may write memory files and MEMORY.md at the same time as you. After saving or editing a memory, re-read the file to verify your change landed intact — re-apply it if a concurrent write clobbered it — before moving on to the next step."
+GRAPHIFY_NOTE="If graphify-out/graph.json exists, keep the knowledge graph current without being asked: run the graphify skill with '. --update' after large changes (big refactors, new modules, many files touched) and every now and then at the end of a substantial task. The graph is shared across all worktrees. If no graph exists, do not build one unless the user asks."
+
+# One long-lived server for every project in the workspace, without host-exec
+start_server() {
+  local port=4096 password_file="$VIBE_HOME/serve-password${PROFILE:+-$PROFILE}"
+  local sock config i ready=0
+  sock="$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+  sock="${sock#unix://}"
+  if ((IS_MACOS)) || [[ ! -S "$sock" ]]; then
+    echo "Error: --serve needs Linux and a local docker daemon on a unix socket" >&2
+    exit 1
+  fi
+  if [[ ! -s "$password_file" ]]; then
+    mkdir -p "$VIBE_HOME"
+    (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
+  fi
+  mkdir -p "$OC_DATA"
+  cat > "$AGENT_HOME/vibe-serve.md" <<EOF
+You run in a long-lived OpenCode server container that serves every project under $SERVE_WORKSPACE, mounted at the same path as on the host. The user moves sessions between projects and worktrees with /cd; a project's worktrees live in its .w/<branch> directory.
+
+Docker is enabled: the host's daemon is reachable at /var/run/docker.sock. It runs on the host, a disposable machine, so docker commands need no approval. Bind-mount sources are host paths, and paths under $SERVE_WORKSPACE are the same here and on the host.
+
+There is no host-exec here: kubectl, argocd, aws, gh and docker are installed in this container. If a task needs a tool or credential that is missing, tell the user instead of working around it.
+
+Each project keeps its context in .opencode/, shared by all its worktrees. On the project's default branch, BACKLOG.md and PROGRESS.md at .opencode/ root are the project-wide files. On any other branch, keep them in .opencode/branches/<branch>/ (slashes become dashes) and read the root ones for global context. MEMORY.md and .opencode/memory/ are shared.
+
+$MEMORY_NOTE
+
+$GRAPHIFY_NOTE
+EOF
+  local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$sock:/var/run/docker.sock"
+    -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}" -v "$OC_DATA:$OC_DATA_MOUNT"
+    "${CLAUDE_PROFILE_VOLS[@]}")
+  if [[ -d "$CLAUDE_HOME" ]]; then vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT"); fi
+  if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
+  if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
+  if [[ -d "$HOME/.ssh" ]]; then vols+=(-v "$HOME/.ssh:/home/dev/.ssh:ro"); fi
+  if [[ -f "$HOME/.gitconfig" ]]; then vols+=(-v "$HOME/.gitconfig:/tmp/host_gitconfig:ro"); fi
+  if [[ -d "$HOME/.config/gh" ]]; then vols+=(-v "$HOME/.config/gh:/tmp/host_gh_config"); fi
+  for i in "${!MOUNT_DIRS[@]}"; do
+    vols+=(-v "${MOUNT_DIRS[$i]}:${MOUNT_TARGETS[$i]}:${MOUNT_MODES[$i]}")
+  done
+  config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\"]}"
+  docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$SERVE_NAME" --restart unless-stopped -p "$port:$port" \
+    --group-add "$(stat -c %g "$sock")" "${vols[@]}" "${EXTRA_ENVS[@]}" \
+    -e VIBE_CAN_ASK=1 -e "VIBE_WORKSPACE=$SERVE_WORKSPACE" -e "WORKDIR=$SERVE_WORKSPACE" \
+    -e "OPENCODE_PASSWORD=$(cat "$password_file")" -e "OPENCODE_CONFIG_CONTENT=$config" \
+    "$IMAGE_NAME" opencode serve --hostname 0.0.0.0 --port "$port" >/dev/null
+  for i in $(seq 1 60); do
+    # No -f: any HTTP status shows the server is up, auth or not
+    if docker exec "$SERVE_NAME" curl -s -o /dev/null "http://127.0.0.1:$port/"; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if ((!ready)); then
+    docker logs --tail 20 "$SERVE_NAME" >&2
+    echo "Error: $SERVE_NAME did not start" >&2
+    exit 1
+  fi
+  echo "$TOOL: serving $SERVE_WORKSPACE at http://$(hostname):$port" >&2
+  echo "$TOOL: user opencode, password in $password_file" >&2
+}
+
+
+if ((SERVE)); then
+  start_server
+  exit 0
 fi
 
 
@@ -3367,25 +3503,6 @@ if ((IS_PI)); then
 elif ((IS_OC)); then
   # One sqlite db holds every project's sessions, so they stay in the data dir
   mkdir -p "$AGENT_HOME" "$OC_DATA"
-  # A self-update would replace the binary the image installed; opus is the default model
-  python3 - "$AGENT_HOME/opencode.json" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-try:
-    with open(path) as f:
-        data = json.load(f)
-except FileNotFoundError:
-    data = {}
-except ValueError:
-    sys.exit(0)
-defaults = {"model": "claude-agent/opus", "worktree": {"directory": ".w"}}
-new = {**defaults, **data, "update": "disable"} if isinstance(data, dict) else data
-if new != data:
-    with open(path + ".tmp", "w") as f:
-        json.dump(new, f, indent=2)
-        f.write("\n")
-    os.replace(path + ".tmp", path)
-PY
 else
 CLAUDE_PROJECTS="${VIBE_DIR}/.projects"
 mkdir -p "$AGENT_HOME" "$CLAUDE_STATE" "$CLAUDE_PROJECTS"
@@ -3956,8 +4073,8 @@ else
   SYSTEM_PROMPT+="BACKLOG.md and PROGRESS.md for this branch live in ${PROJ}/branches/${VIBE_BRANCH_SLUG}/ — read and write them there, and create the directory if it does not exist. The BACKLOG.md and PROGRESS.md at ${PROJ}/ root are project-wide and owned by the default branch: read them for global context and update a global task's status when your work changes it, but keep this branch's own plans and progress in your subdirectory. ${PROJ}/ is shared across all worktrees. MEMORY.md and ${PROJ}/memory/ remain shared."$'\n\n'
 fi
 
-SYSTEM_PROMPT+="Memory is shared across concurrent sessions: agents in other worktrees or parallel sessions may write memory files and MEMORY.md at the same time as you. After saving or editing a memory, re-read the file to verify your change landed intact — re-apply it if a concurrent write clobbered it — before moving on to the next step."$'\n\n'
-SYSTEM_PROMPT+="If graphify-out/graph.json exists, keep the knowledge graph current without being asked: run the graphify skill with '. --update' after large changes (big refactors, new modules, many files touched) and every now and then at the end of a substantial task. The graph is shared across all worktrees. If no graph exists, do not build one unless the user asks."$'\n\n'
+SYSTEM_PROMPT+="$MEMORY_NOTE"$'\n\n'
+SYSTEM_PROMPT+="$GRAPHIFY_NOTE"$'\n\n'
 
 if [[ ${#MOUNT_DIRS[@]} -gt 0 ]]; then
   _names=()
