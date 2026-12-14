@@ -859,8 +859,13 @@ RUN arch="$(dpkg --print-architecture)" \
     "https://github.com/getsops/sops/releases/download/$sops/sops-$sops.linux.$arch" \
   && chmod +x /usr/local/bin/sops \
   && curl -fsSL https://get.opentofu.org/install-opentofu.sh | sh -s -- --install-method deb \
+  && glab="$(curl -fsSL https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/permalink/latest \
+    | sed -n 's/.*"tag_name":"v\([^"]*\)".*/\1/p')" \
+  && curl -fsSLo /tmp/glab.deb \
+    "https://gitlab.com/gitlab-org/cli/-/releases/v$glab/downloads/glab_${glab}_linux_$arch.deb" \
   && apt-get update -y \
-  && apt-get install -y --no-install-recommends age ansible jq \
+  && apt-get install -y --no-install-recommends age ansible jq /tmp/glab.deb \
+  && rm -f /tmp/glab.deb \
   && rm -rf /var/lib/apt/lists/*
 
 ENV USER=dev
