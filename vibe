@@ -479,19 +479,27 @@ export default {
 EOF
   # Read-only advisor subagents; the global AGENTS.md says when to consult them.
   sudo mkdir -p /etc/opencode/agents
-  for m in opus fable; do
+  fable_model=fable
+  [[ -d "$HOME/.claude-profiles/efficity" ]] && fable_model=fable@efficity
+  for m in opus fable fable-fallback; do
     if [[ $m == opus ]]; then
+      model=opus
       desc="Advisor on Claude Opus. Reviews a plan, a stuck problem or finished work and returns guidance."
       escalate="Escalation: if the agent is stuck and you cannot see a way forward either, end with \"Escalate to advisor-fable\" and one line on what Fable should focus on. Fable is expensive: never recommend it for routine reviews, or when your own advice gives a clear next step."
-    else
+    elif [[ $m == fable ]]; then
+      model=$fable_model
       desc="Advisor on Claude Fable, expensive. Launch for security work (permission gates, allowlists, sandboxing, auth, secrets, parsing untrusted input), when the user explicitly asks for it, or when advisor-opus recommends escalating to Fable. Use advisor-opus for everything else."
+      escalate="Do not recommend escalating further."
+    else
+      model=fable
+      desc="Backup for advisor-fable on another account. Launch only when advisor-fable fails (quota, auth or model errors), with the same brief."
       escalate="Do not recommend escalating further."
     fi
     sudo tee /etc/opencode/agents/advisor-$m.md >/dev/null <<EOF
 ---
 description: $desc Pass it the task, your plan or changes, the relevant files and what you tried; it sees nothing else.
 mode: subagent
-model: claude-agent/$m
+model: claude-agent/$model
 permissions:
   - { action: edit, resource: "*", effect: deny }
   - { action: shell, resource: "*", effect: deny }
@@ -1349,6 +1357,8 @@ Skip it for short tasks where the next step is obvious. The advisor sees only yo
 Security work goes to `advisor-fable` instead, whatever model you are: permission gates, allowlists, sandboxing, authentication, secrets, or parsing untrusted input. Consult it on the plan before implementing and on the result before declaring done, and give it your tests.
 
 Otherwise use `advisor-fable` only when the user explicitly asks for it, or when `advisor-opus` recommends escalating to it. Then pass Fable the same brief plus the advice from Opus.
+
+If `advisor-fable` fails (quota, auth or model errors), send the same brief to `advisor-fable-fallback`.
 ADVISOR
   inject_section "## Advisor (maintained by the vibe utility)" "$ADVISOR_CONTENT"
 fi
