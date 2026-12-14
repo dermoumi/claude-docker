@@ -1338,6 +1338,7 @@ Disposable Ubuntu Docker container with passwordless sudo. Install freely.
 After installing a tool, append its directory to ~/.bin-paths.
 At session start, run: export PATH="$(cat ~/.bin-paths 2>/dev/null | tr '\n' ':'):$PATH"
 Put reusable tools you write (scripts or small CLIs, e.g. a Forgejo client for PRs and issues like gh) in ~/.vibe/tools/: it is on PATH and shared with every project and container. Check it before writing a new one, make each executable with a --help, and never wrap docker or host-exec calls in them.
+~/.vibe/dropbox/ is shared with the user's host (~/.vibe/dropbox there) for handing over files, folders and secrets both ways. Treat dropped secrets as plaintext: move what you need into a proper store, never print or commit them, and delete the dropped copy once stored.
 
 Save project context in .claude/: BACKLOG.md and PROGRESS.md in the location named in your system prompt (project-wide at .claude/ root on the default branch, .claude/branches/<branch>/ elsewhere); MEMORY.md and per-memory files under .claude/memory/ are shared across all branches. .claude/ is bind-mounted from the parent repo, persists across worktrees. Max 150 lines per file.
 ENV
@@ -4088,10 +4089,12 @@ start_server() {
   fi
   local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}"
     -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
+    -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox"
     # What gates the agent stays read-only to it; rules are added with --allow on the host
     -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
     -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
   mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools"
+  mkdir -m 700 -p "$VIBE_HOME/dropbox"
   if [[ ! -s "$password_file" ]]; then
     (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
   fi
@@ -4716,10 +4719,12 @@ else
   )
 fi
 mkdir -p "$VIBE_HOME/allow" "$VIBE_HOME/tools"
+mkdir -m 700 -p "$VIBE_HOME/dropbox"
 VOLUMES+=(
   "${SKILLS_VOL[@]}"
   -v "$VIBE_HOME/allow:/home/dev/.vibe-allow"
   -v "$VIBE_HOME/tools:/home/dev/.vibe/tools"
+  -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox"
   -v "$VIBE_DIR:$VIBE_MOUNT"
   -v "$GRAPHIFY_DIR:$GRAPHIFY_MOUNT"
 )
