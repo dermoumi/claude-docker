@@ -3336,6 +3336,7 @@ OC_AUTH = "Basic " + base64.b64encode(f"opencode:{os.environ['OPENCODE_PASSWORD'
 EVENTS = {"pull_request_approved", "pull_request_review_approved"}
 REPO_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 LOGIN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+SID_RE = re.compile(r"ses_[A-Za-z0-9]+")
 SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 REF_RE = re.compile(r"[A-Za-z0-9_./-]+")
 ORIGIN_RE = re.compile(r"(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+?)(?:\.git)?/?")
@@ -3453,6 +3454,22 @@ def is_checkout(root, repo, ref):
     return bool(m) and m.group(1).lower() == FORGE_HOST and m.group(2).lower() == repo.lower()
 
 
+def recorded_session(repo, n):
+    """The session fj recorded as opening this PR, if it still exists."""
+    try:
+        with open(os.path.join(WORKSPACE, ".vibe", "pr-sessions", repo.lower(), str(n))) as f:
+            sid = f.read(100).strip()
+    except OSError:
+        return None
+    if not SID_RE.fullmatch(sid):
+        return None
+    try:
+        s = oc("GET", f"/session/{sid}")["data"]
+    except urllib.error.HTTPError:
+        return None
+    return None if (s.get("time") or {}).get("archived") else sid
+
+
 def find_session(repo, ref):
     """Newest top-level session in a .w worktree that has the PR's branch checked out."""
     roots, checked, best = {}, {}, None
@@ -3486,7 +3503,7 @@ def handle(repo, n):
     key = (repo.lower(), n, sha)
     if key in delivered:
         return log(f"{repo}#{n}: already delivered for {sha[:12]}")
-    sid = find_session(repo, ref)
+    sid = recorded_session(repo, n) or find_session(repo, ref)
     if not sid:
         return log(f"{repo}#{n}: dropped, no session has {ref} checked out")
     text = TEMPLATE.format(approver=approver, repo=repo, n=n, sha=sha, forge=FORGE)
