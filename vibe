@@ -410,6 +410,9 @@ fi
 if [[ -n "${GNUPG_SOCK:-}" ]]; then
   grep -qxF no-autostart "$HOME/.gnupg/gpg.conf" 2>/dev/null \
     || echo no-autostart >> "$HOME/.gnupg/gpg.conf"
+elif [[ -d "$HOME/.gnupg/private-keys-v1.d" ]]; then
+  # A mounted keyring (--serve) with no-autostart in gpg.conf: start its agent before the tool runs
+  gpgconf --launch gpg-agent 2>/dev/null || true
 fi
 
 if [[ -n "${GPG_PUBKEYS:-}" && ! -f /tmp/.gpg_keys_imported ]]; then
