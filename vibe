@@ -68,7 +68,9 @@ usage() {
         4096 in the foreground, for a service manager to run; with -x, stop
         it. VIBE_SERVE_ADDR=IP publishes the port on IP only. With ca.crt,
         server.crt and server.key in ~/.vibe/serve-tls, it serves HTTPS to
-        clients holding a certificate from that CA instead of a password" \
+        clients holding a certificate from that CA instead of a password.
+        With forgejo.json in ~/.vibe/serve-hooks, port 4098 takes Forgejo
+        webhooks and prompts the session that opened an approved PR" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
         ~/.vibe/opencode-profiles/P instead of ~/.config/opencode and ~/.local/share/opencode"
   cat <<EOF
@@ -3293,6 +3295,272 @@ PY
 DOCKER_GATE_NOTE="Read-only docker commands run without a prompt when written as plain docker SUBCOMMAND with no options before it: ps, images, logs (not -f), inspect, version, info, top, port, diff, history, stats --no-stream, system df, and ls/inspect (plus logs, top, port, diff, stats for containers) under container, image, network, volume and context. The user must approve every other docker command, each time, even in bypass mode: run docker directly in a Bash call, never through scripts, aliases or raw socket access, so the user sees exactly what they approve. Chain related changes in one call (docker stop x && docker rm x) so they are approved together."
 HOST_NOTE="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Use it only for what cannot be done in this container: the project and its git repository are mounted here, so read and edit project files and run git (status, diff, log, commit, push) directly, never through host-exec. Call it directly in a Bash call (never through scripts, xargs, eval, variables holding the name, or raw socket access: those are refused or need approval), and never edit the allowlist yourself; the user grows it by sending host-allow messages, which vibe handles."$'\n\n'"Calls on the user's allowlist run without a prompt; every other call waits for the user's approval. Read the allowlist with: cat ~/.vibe-allow/host-exec. A rule like 'kubectl get' allows any call whose leading words match (wildcards allowed); '!PROG PATTERN' refuses calls with a matching argument; namespace and context options (kubectl -n/--context, helm --kube-context, aws --profile/--region, systemctl --user) are ignored when matching. Shape calls so they match: put the subcommand right after the program and options after it (kubectl get pods -n x, not kubectl --request-timeout 5s get pods), and do filtering and saving in the container (host-exec kubectl get pods -o yaml | grep image | head, or > \$TMPFILE): pipes, redirects and variables are fine outside the host-exec words, but host-exec arguments must not contain \$VAR (even double-quoted), \$(...), backticks or unquoted globs. Keep a call that needs approval separate from allowlisted ones, so only it waits."$'\n\n'"For several host reads in one go, host-exec bash -c 'A; B | C' also runs unprompted when every command in it is allowlisted and it uses only ; && || |, \$NAME, \${NAME} or ~ at the start of a word (a path may follow), redirects to /dev/null or 2>&1, and globs that neither start a word nor sit in an option name, like /usr/bin/foo* (no {a,b}, \$(...), other redirects, comments, newlines, \$, ~ or globs in kubectl, oc, helm, aws or gcloud commands, or kubectl exec, docker exec or ssh inside). Rules marked @kubectl exec, @docker exec or @ssh HOST make allowlisted commands run unprompted inside pods, containers or those ssh hosts too: use kubectl exec POD -- CMD or -- sh -c 'A; B | C' (a glob or pipe meant for the pod must sit inside that sh -c, since bare ones are expanded in this container; globs allowed there, but not at the start of a word or in an option name; no {a,b}; no \$VAR; no -t/-it; docker compose exec needs -T) and ssh HOST CMD with only -p, -l and simple flags. With @kubectl dry-run, kubectl apply/create/delete/patch and other changes run unprompted when they carry --dry-run=server or --dry-run=client (with the =, right after the resource or a --name=value option, not after an option that takes a separate value; no --force, --prune or set env --list). sed is allowed only as sed -n N,Mp FILE. For multi-line scripts use host-exec bash -s <<'EOF' ... EOF, never a file, so the user sees what runs; that always needs approval."
 
+# Receiver behind the hooks server in start_server
+write_webhooks() {
+  cat > "$HOOKS_DIR/webhooks.py" <<'PY'
+"""Turns Forgejo approvals of the agent's pull requests into prompts for its session.
+
+nginx owns the public listener and forwards only POST /hooks/forgejo here. The
+payload is only a trigger: every fact the prompt states is re-read from the API.
+Usage: webhooks.py LISTEN_PORT OPENCODE_PORT CONFIG_JSON
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+LISTEN, OPENCODE = int(sys.argv[1]), int(sys.argv[2])
+with open(sys.argv[3]) as f:
+    CONF = json.load(f)
+FORGE = CONF["url"].rstrip("/")
+FORGE_HOST = urllib.parse.urlsplit(FORGE).hostname.lower()
+SECRET = CONF["secret"].encode()
+AUTHOR = CONF["author"]
+APPROVERS = set(CONF["approvers"])
+# Anyone can sign with an empty key
+if len(SECRET) < 16 or not CONF["token"] or not AUTHOR or not APPROVERS:
+    sys.exit("webhooks: config needs a secret of 16+ bytes, a token, an author and approvers")
+WORKSPACE = os.path.realpath(os.environ["VIBE_WORKSPACE"])
+OC_AUTH = "Basic " + base64.b64encode(f"opencode:{os.environ['OPENCODE_PASSWORD']}".encode()).decode()
+# Forgejo puts one name in X-Forgejo-Event and the other in X-Forgejo-Event-Type
+EVENTS = {"pull_request_approved", "pull_request_review_approved"}
+REPO_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+LOGIN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+REF_RE = re.compile(r"[A-Za-z0-9_./-]+")
+ORIGIN_RE = re.compile(r"(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+?)(?:\.git)?/?")
+MAX_BODY = 256 * 1024
+TEMPLATE = (
+    "{approver} approved {repo}#{n} at {sha} ({forge}/{repo}/pulls/{n}). You opened it, and this approval "
+    "is the go-ahead to merge it. Squash-merge it pinned to the approved commit, which Forgejo refuses if "
+    "the head has moved since: fj api POST /repos/{repo}/pulls/{n}/merge "
+    "'{{\"Do\":\"squash\",\"head_commit_id\":\"{sha}\"}}'. Then follow any rollout through to healthy and "
+    "report the result; if something fails, say so."
+)
+
+jobs = queue.Queue(maxsize=32)
+delivered = {}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise urllib.error.URLError("redirect refused")
+
+
+# No proxies from the environment: both endpoints are fixed
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+def log(msg):
+    print(f"webhooks: {msg}", file=sys.stderr, flush=True)
+
+
+def call(method, url, headers, payload=None, cap=4 << 20):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with opener.open(req, timeout=10) as resp:
+        body = resp.read(cap + 1)
+    if len(body) > cap:
+        raise ValueError(f"response from {url} too large")
+    return json.loads(body) if body.strip() else None
+
+
+def forge(path):
+    return call("GET", f"{FORGE}/api/v1{path}", {"Authorization": f"token {CONF['token']}", "Accept": "application/json"})
+
+
+def oc(method, path, payload=None):
+    headers = {"Authorization": OC_AUTH, "Content-Type": "application/json"}
+    return call(method, f"http://127.0.0.1:{OPENCODE}/api{path}", headers, payload)
+
+
+def verify(repo, n):
+    """Return (approver, sha, ref) if the PR is the agent's, open and approved on its head, else a reason."""
+    pr = forge(f"/repos/{repo}/pulls/{n}")
+    head, base = pr["head"], pr["base"]
+    if pr["state"] != "open" or pr.get("merged") or pr["user"]["login"] != AUTHOR:
+        return None, f"not an open pull request by {AUTHOR}"
+    names = [(side.get("repo") or {}).get("full_name") for side in (head, base)]
+    if not all(isinstance(name, str) and name.lower() == repo.lower() for name in names):
+        return None, "head branch is on a fork"
+    sha, ref = head["sha"], head["ref"]
+    if not SHA_RE.fullmatch(sha) or not REF_RE.fullmatch(ref):
+        return None, "unexpected head sha or ref"
+    # Only verdicts count, so a later comment can't cancel an approval. A dismissed
+    # latest verdict means none, so dismissing a rejection can't revive an older approval.
+    latest = {}
+    for page in range(1, 21):
+        batch = forge(f"/repos/{repo}/pulls/{n}/reviews?page={page}&limit=50")
+        if not batch:
+            break
+        for r in batch:
+            login = (r.get("user") or {}).get("login")
+            if login in APPROVERS and r.get("state") in ("APPROVED", "REQUEST_CHANGES"):
+                if login not in latest or r["id"] > latest[login]["id"]:
+                    latest[login] = r
+    else:
+        return None, "too many reviews to check"
+    latest = {login: r for login, r in latest.items() if not r.get("dismissed")}
+    if any(r["state"] == "REQUEST_CHANGES" for r in latest.values()):
+        return None, "changes requested"
+    ok = [r for r in latest.values() if r["state"] == "APPROVED" and not r.get("stale") and r.get("commit_id") == sha]
+    if not ok:
+        return None, "not approved on the current head"
+    approver = ok[0]["user"]["login"]
+    if not LOGIN_RE.fullmatch(approver):
+        return None, "unexpected approver login"
+    return (approver, sha, ref), None
+
+
+def git(directory, *args):
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    cmd = ["git", "-c", "core.fsmonitor=false", "-C", directory, *args]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=env).stdout.strip()
+
+
+def worktree_root(directory):
+    """The .w worktree a session directory sits in, or None."""
+    try:
+        if not os.path.isdir(directory):
+            return None
+        root = os.path.realpath(git(directory, "rev-parse", "--show-toplevel") or "/")
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"skipping {directory}: {e}")
+        return None
+    if root == WORKSPACE or os.path.commonpath([root, WORKSPACE]) != WORKSPACE:
+        return None
+    return root if ".w" in os.path.relpath(root, WORKSPACE).split(os.sep) else None
+
+
+def is_checkout(root, repo, ref):
+    try:
+        if git(root, "symbolic-ref", "--short", "HEAD") != ref:
+            return False
+        m = ORIGIN_RE.fullmatch(git(root, "remote", "get-url", "origin"))
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"skipping {root}: {e}")
+        return False
+    return bool(m) and m.group(1).lower() == FORGE_HOST and m.group(2).lower() == repo.lower()
+
+
+def find_session(repo, ref):
+    """Newest top-level session in a .w worktree that has the PR's branch checked out."""
+    roots, checked, best = {}, {}, None
+    query = {"parentID": "null", "archived": "false", "limit": "100"}
+    for _ in range(100):
+        page = oc("GET", "/session?" + urllib.parse.urlencode(query))
+        for s in page["data"]:
+            directory = (s.get("location") or {}).get("directory")
+            # Filtered again here in case a later page's cursor drops the query's filters
+            if not directory or s.get("parentID") or (s.get("time") or {}).get("archived"):
+                continue
+            if directory not in roots:
+                roots[directory] = worktree_root(directory)
+            root = roots[directory]
+            if root and root not in checked:
+                checked[root] = is_checkout(root, repo, ref)
+            if root and checked[root] and (best is None or s["time"]["updated"] > best["time"]["updated"]):
+                best = s
+        cursor = (page.get("cursor") or {}).get("next")
+        if not cursor or not page["data"]:
+            break
+        query = {"cursor": cursor}
+    return best and best["id"]
+
+
+def handle(repo, n):
+    found, reason = verify(repo, n)
+    if not found:
+        return log(f"{repo}#{n}: dropped, {reason}")
+    approver, sha, ref = found
+    key = (repo.lower(), n, sha)
+    if key in delivered:
+        return log(f"{repo}#{n}: already delivered for {sha[:12]}")
+    sid = find_session(repo, ref)
+    if not sid:
+        return log(f"{repo}#{n}: dropped, no session has {ref} checked out")
+    text = TEMPLATE.format(approver=approver, repo=repo, n=n, sha=sha, forge=FORGE)
+    meta = {"source": "forgejo", "repo": repo, "pr": n, "sha": sha}
+    oc("POST", f"/session/{sid}/prompt", {"text": text, "delivery": "queue", "metadata": meta})
+    # Only after a successful delivery, so a redelivery from Forgejo can retry a failed one
+    delivered[key] = True
+    while len(delivered) > 1000:
+        delivered.pop(next(iter(delivered)))
+    log(f"{repo}#{n}: prompted {sid}")
+
+
+def worker():
+    while True:
+        repo, n = jobs.get()
+        try:
+            handle(repo, n)
+        except Exception as e:
+            log(f"{repo}#{n}: failed, {type(e).__name__}: {e}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, why):
+        if code >= 400:
+            log(f"{self.command} {self.path}: {code} {why}")
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/hooks/forgejo":
+            return self.reply(404, "unknown path")
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.reply(411, "no length")
+        if not 0 < size <= MAX_BODY:
+            return self.reply(413, "bad length")
+        body = self.rfile.read(size)
+        sig = self.headers.get("X-Hub-Signature-256", "").removeprefix("sha256=")
+        sig = sig or self.headers.get("X-Forgejo-Signature", "")
+        want = hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig.lower().encode(), want.encode()):
+            return self.reply(401, "bad signature")
+        names = {self.headers.get(h, "") for h in ("X-Forgejo-Event", "X-Forgejo-Event-Type", "X-Gitea-Event")}
+        if not names & EVENTS:
+            return self.reply(204, "ignored event")
+        try:
+            payload = json.loads(body)
+            repo = payload["repository"]["full_name"]
+            n = payload["pull_request"]["number"]
+        except (ValueError, KeyError, TypeError):
+            return self.reply(400, "bad payload")
+        if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or type(n) is not int or n <= 0:
+            return self.reply(400, "bad repo or number")
+        try:
+            jobs.put_nowait((repo, n))
+        except queue.Full:
+            return self.reply(503, "queue full")
+        log(f"{repo}#{n}: queued")
+        self.reply(202, "")
+
+
+if __name__ == "__main__":
+    threading.Thread(target=worker, daemon=True).start()
+    HTTPServer(("127.0.0.1", LISTEN), Handler).serve_forever()
+PY
+}
+
 # One long-lived server for every project in the workspace. It stays in the
 # foreground, so a service manager such as systemd owns its lifecycle.
 start_server() {
@@ -3332,6 +3600,31 @@ start_server() {
     ssl_client_certificate /etc/vibe-serve-tls/ca.crt;
     ssl_verify_client on;"
     basic="proxy_set_header Authorization \"Basic $(printf 'opencode:%s' "$OPENCODE_PASSWORD" | base64 -w0)\";"
+  fi
+  local hooks="$VIBE_HOME/serve-hooks$suffix" hooks_conf="" hooks_sh="" hooks_pub=()
+  if [[ -f "$hooks/forgejo.json" ]]; then
+    vols+=(-v "$hooks:/etc/vibe-serve-hooks:ro")
+    hooks_pub=(-p "${VIBE_SERVE_ADDR:+$VIBE_SERVE_ADDR:}$((port + 2)):$((port + 2))")
+    # Its own server, so a path trick on the public route can never reach opencode
+    hooks_conf="server {
+    listen $((port + 2))${tls_conf:+ ssl};
+    $tls_conf
+    access_log /dev/stderr;
+    client_max_body_size 256k;
+    client_header_timeout 10s;
+    client_body_timeout 10s;
+    location = /hooks/forgejo {
+      limit_except POST {
+        deny all;
+      }
+      proxy_pass http://127.0.0.1:$((port + 3))/hooks/forgejo;
+    }
+    location / {
+      return 404;
+    }
+  }"
+    hooks_sh='(while :; do python3 -I "$(dirname "$0")/webhooks.py" '"$((port + 3)) $((port + 1))"' /etc/vibe-serve-hooks/forgejo.json; sleep 5; done) &
+wh=$!'
   fi
   mkdir -m 700 -p "$relay"
   chmod 700 "$relay"
@@ -3430,27 +3723,31 @@ http {
       sub_filter "</head>" "<style>@supports not selector(::-webkit-scrollbar){[data-component=dialog-overlay]{pointer-events:none!important}}</style></head>";
     }
   }
+  $hooks_conf
 }
 EOF
   chmod 600 "$HOOKS_DIR/nginx.conf"
   cat > "$HOOKS_DIR/serve.sh" <<EOF
 #!/bin/bash
-# The container stops when either process exits. One TERM each: a second
-# one makes opencode abandon its shutdown.
+# The container stops when opencode or nginx exits; the webhook receiver is
+# restarted instead. One TERM each: a second one makes opencode abandon its
+# shutdown.
 opencode serve --hostname 127.0.0.1 --port $((port + 1)) &
 oc=\$!
 nginx -c "\$(dirname "\$0")/nginx.conf" &
 ng=\$!
+$hooks_sh
 stop() {
   trap '' TERM INT
-  kill "\$oc" "\$ng" 2>/dev/null
-  wait
+  kill "\$oc" "\$ng" \${wh:-} 2>/dev/null
+  wait "\$oc" "\$ng"
   exit
 }
 trap stop TERM INT
-wait -n
+wait -n "\$oc" "\$ng"
 stop
 EOF
+  write_webhooks
   if [[ -d "$CLAUDE_HOME" ]]; then vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT"); fi
   if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
   if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
@@ -3475,7 +3772,7 @@ EOF
   rm -rf "$SERVE_PROJECT"
   echo "$TOOL: serving $SERVE_WORKSPACE at $scheme://$(hostname):$port" >&2
   [[ -n "$tls_conf" ]] || echo "$TOOL: user opencode, password in $password_file" >&2
-  exec docker run --rm --name "$SERVE_NAME" -p "${VIBE_SERVE_ADDR:+$VIBE_SERVE_ADDR:}$port:$port" \
+  exec docker run --rm --name "$SERVE_NAME" -p "${VIBE_SERVE_ADDR:+$VIBE_SERVE_ADDR:}$port:$port" "${hooks_pub[@]}" \
     "${vols[@]}" "${EXTRA_ENVS[@]}" -e OPENCODE_PASSWORD \
     -e VIBE_CAN_ASK=1 -e VIBE_ALLOW_RO=1 -e "VIBE_WORKSPACE=$SERVE_WORKSPACE" -e "WORKDIR=$SERVE_WORKSPACE" \
     -e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER" -e "OPENCODE_CONFIG_CONTENT=$config" \
