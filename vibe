@@ -3455,10 +3455,12 @@ EOF
   if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
   if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
   if [[ -d "$HOME/.ssh" ]]; then
-    vols+=(-v "$HOME/.ssh:/home/dev/.ssh:ro")
-    # A missing source would make docker create a directory
-    touch "$HOME/.ssh/known_hosts"
-    vols+=(-v "$HOME/.ssh/known_hosts:/home/dev/.ssh/known_hosts")
+    vols+=(-v "$HOME/.ssh:/home/dev/.ssh")
+    # Files the host's ssh/sshd would act on; touch so docker doesn't create directories
+    for f in authorized_keys authorized_keys2 config rc; do
+      touch "$HOME/.ssh/$f"
+      vols+=(-v "$HOME/.ssh/$f:/home/dev/.ssh/$f:ro")
+    done
   fi
   if [[ -f "$HOME/.gitconfig" ]]; then vols+=(-v "$HOME/.gitconfig:/tmp/host_gitconfig:ro"); fi
   if [[ -d "$HOME/.config/gh" ]]; then vols+=(-v "$HOME/.config/gh:/tmp/host_gh_config"); fi
