@@ -860,7 +860,7 @@ RUN arch="$(dpkg --print-architecture)" \
   && chmod +x /usr/local/bin/sops \
   && curl -fsSL https://get.opentofu.org/install-opentofu.sh | sh -s -- --install-method deb \
   && apt-get update -y \
-  && apt-get install -y --no-install-recommends age ansible \
+  && apt-get install -y --no-install-recommends age ansible jq \
   && rm -rf /var/lib/apt/lists/*
 
 ENV USER=dev
