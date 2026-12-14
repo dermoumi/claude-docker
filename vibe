@@ -262,6 +262,7 @@ set_profile_paths() {
     fi
     AGENT_MOUNT=/home/dev/.config/opencode
     OC_DATA_MOUNT=/home/dev/.local/share/opencode
+    OC_CLAUDE_WRAPPER="$AGENT_MOUNT/vibe-hooks/claude"
     # opencode's claude-agent provider runs the container's claude CLI against
     # the host's login, so profiles keep sharing the host claude home.
     CLAUDE_HOME="${HOME}/.claude"
@@ -293,6 +294,17 @@ set_profile_paths() {
   if [[ -n "$PROFILE" ]]; then
     SKILLS_VOL=(-v "${DEFAULT_HOME}/skills:${AGENT_MOUNT}/skills")
   fi
+}
+
+# A year-long `claude setup-token` token in the profile's Claude dir replaces
+# its refreshed login. Passed by name so the host's process list never shows it.
+set_token_env() {
+  TOKEN_ENV=()
+  ((IS_PI || IS_OC)) && return 0
+  [[ -s "$AGENT_HOME/.vibe-oauth-token" ]] || return 0
+  CLAUDE_CODE_OAUTH_TOKEN="$(<"$AGENT_HOME/.vibe-oauth-token")"
+  export CLAUDE_CODE_OAUTH_TOKEN
+  TOKEN_ENV=(-e CLAUDE_CODE_OAUTH_TOKEN)
 }
 
 # Both ends of the skills mount must exist, or docker creates them root-owned
@@ -928,6 +940,7 @@ if ((ISOLATED)); then
   write_project_profile "$_profile_file"
   read_project_profile "$_profile_file"
   set_profile_paths
+  set_token_env
   make_agent_home
   if ((IS_PI)); then
     exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
@@ -939,6 +952,7 @@ if ((ISOLATED)); then
     OC_EXTRA=("${CLAUDE_PROFILE_VOLS[@]}")
     [[ -d "$CLAUDE_HOME" ]] && OC_EXTRA+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
     [[ -f "$CLAUDE_JSON" ]] && OC_EXTRA+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
+    [[ -f "$AGENT_HOME/vibe-hooks/claude" ]] && OC_EXTRA+=(-e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER")
     exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
       -v "${AGENT_HOME}:${AGENT_MOUNT}" -v "${OC_DATA}:${OC_DATA_MOUNT}" \
       "${OC_EXTRA[@]}" \
@@ -947,7 +961,7 @@ if ((ISOLATED)); then
   [[ -f "$CLAUDE_JSON" ]] || echo '{}' > "$CLAUDE_JSON"
   claude_query_input
   exec docker run --rm "${QUERY_STDIN_FLAG[@]}" -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
-    -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
+    "${TOKEN_ENV[@]}" -v "${CLAUDE_JSON}:/tmp/host_claude_json" \
     -v "${AGENT_HOME}:${AGENT_MOUNT}" \
     "$IMAGE_NAME" "${CLAUDE_QUERY[@]}"
 fi
@@ -1152,6 +1166,7 @@ done
 LOCAL_DIRS=("${_local[@]}")
 
 set_profile_paths
+set_token_env
 
 # Rules, hooks and settings live in the agent home so vibe leaves no footprint
 # in the project (a third-party repo may ship its own .claude/). Whichever home
@@ -2974,6 +2989,17 @@ export default {
   },
 };
 TS
+# Claude Agent's claude: uses the token of the config dir the model points at
+cat > "$HOOKS_DIR/claude" <<'SH'
+#!/bin/sh
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ -s "$dir/.vibe-oauth-token" ]; then
+  CLAUDE_CODE_OAUTH_TOKEN="$(cat "$dir/.vibe-oauth-token")"
+  export CLAUDE_CODE_OAUTH_TOKEN
+fi
+exec "$HOME/.local/bin/claude" "$@"
+SH
+chmod +x "$HOOKS_DIR/claude"
 # A fresh opencode data dir has no Claude Agent connection until /connect
 install_oc_plugin vibe-claude-agent <<'TS'
 export default {
@@ -3140,6 +3166,7 @@ EOF
   docker run -d --name "$SERVE_NAME" --restart unless-stopped -p "$port:$port" \
     --group-add "$(stat -c %g "$sock")" "${vols[@]}" "${EXTRA_ENVS[@]}" \
     -e VIBE_CAN_ASK=1 -e "VIBE_WORKSPACE=$SERVE_WORKSPACE" -e "WORKDIR=$SERVE_WORKSPACE" \
+    -e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER" \
     -e "OPENCODE_PASSWORD=$(cat "$password_file")" -e "OPENCODE_CONFIG_CONTENT=$config" \
     "$IMAGE_NAME" opencode serve --hostname 0.0.0.0 --port "$port" >/dev/null
   for i in $(seq 1 60); do
@@ -3723,6 +3750,8 @@ ENVS=(
   -e COLORTERM
   "${EXTRA_ENVS[@]}"
 )
+ENVS+=("${TOKEN_ENV[@]}")
+((IS_OC)) && ENVS+=(-e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER")
 [[ -n "$SSH_RELAY_PORT" ]] && ENVS+=(-e "SSH_RELAY_PORT=${SSH_RELAY_PORT}")
 [[ -n "$GPG_RELAY_PORT" ]] && ENVS+=(-e "GPG_RELAY_PORT=${GPG_RELAY_PORT}")
 if ((IS_MACOS)); then
