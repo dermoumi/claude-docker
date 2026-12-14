@@ -2309,11 +2309,37 @@ def push_allowed(args):
 AUTO_COMMIT_REPOS = {"claude-docker", "homelab"}
 HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", re.S)
 MOVES_HEAD = {"checkout", "switch", "symbolic-ref", "worktree"}
+MOVES_DIR = {"cd", "pushd"}
+SHELLS = {"sh", "bash", "zsh", "dash", "eval", "xargs", "env", "exec", "source"}
+REWRITES_HISTORY = {"merge", "rebase", "cherry-pick", "revert", "am", "pull"}
+SAFE_HISTORY_ARGS = {"--abort", "--quit"}
 
 def git_at(cwd, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
     return r.returncode, r.stdout.strip()
+
+def shell_words(cmd):
+    lex = shlex.shlex(HEREDOC_RE.sub("", cmd), posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    try:
+        return list(lex)
+    except ValueError:
+        return None
+
+def hides_target(words):
+    # Nested shells hide a cd inside one quoted word, so they count too
+    return words is None or any(w in MOVES_DIR or w.startswith("GIT_") or w.split("/")[-1] in SHELLS
+                                for w in words)
+
+def branch_at(path):
+    """(branch or "" when detached, whether it is the default branch); None on error."""
+    code, branch = git_at(path, "symbolic-ref", "--short", "-q", "HEAD")
+    if code > 1:
+        return None
+    code, default = git_at(path, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+    default = default.removeprefix("origin/") if not code else ""
+    return branch, bool(branch) and branch in ("main", "master", default)
 
 def auto_commit_refusal(cmd, cwd):
     """None allows the commit, "" falls back to the normal gate, else why it is refused."""
@@ -2322,25 +2348,46 @@ def auto_commit_refusal(cmd, cwd):
     code, common = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if code or os.path.basename(os.path.dirname(common)) not in AUTO_COMMIT_REPOS:
         return ""
-    lex = shlex.shlex(HEREDOC_RE.sub("", cmd), posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    try:
-        words = list(lex)
-    except ValueError:
-        words = None
-    if words is None or any(w in ("cd", "pushd") or w.startswith("GIT_") for w in words) or any(
-            w == "git" and n.startswith("-") or w in MOVES_HEAD for w, n in zip(words, words[1:] + [""])):
+    words = shell_words(cmd)
+    if hides_target(words) or any(w.split("/")[-1] == "git" and n.startswith("-") or w in MOVES_HEAD
+                                  for w, n in zip(words, words[1:] + [""])):
         return ("auto-commit needs the command to run in the worktree itself: set the shell's "
                 "workdir to it, with no cd, git -C, GIT_* variables or branch switching.")
     code, git_dir = git_at(cwd, "rev-parse", "--absolute-git-dir")
     if code or git_dir == common:
         return ("auto-commit only works in a linked worktree (.w/<branch>); the main checkout "
                 "needs the user to say \"commit\".")
-    code, branch = git_at(cwd, "symbolic-ref", "--short", "-q", "HEAD")
-    code2, default = git_at(cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
-    default = default.removeprefix("origin/") if not code2 else ""
-    if code or not branch or branch in ("main", "master", default):
+    at = branch_at(cwd)
+    if not at or not at[0] or at[1]:
         return "auto-commit never applies to the default branch or a detached HEAD."
+    return None
+
+def history_refusal(cmd, cwd):
+    """Why a merge, rebase or similar would add commits to the default branch, else None."""
+    words = shell_words(cmd)
+    unknown = hides_target(words) or not (isinstance(cwd, str) and os.path.isabs(cwd))
+    words = words or cmd.split()
+    for i, w in enumerate(words):
+        if w.split("/")[-1] != "git":
+            continue
+        j, target = i + 1, cwd
+        while j < len(words) and words[j].startswith("-"):
+            if words[j] == "-C" and j + 1 < len(words) and not unknown:
+                target = os.path.join(target, words[j + 1])
+            elif words[j].startswith(("--git-dir", "--work-tree")):
+                unknown = True
+            j += 2 if words[j] in VALUE_FLAGS else 1
+        if j >= len(words) or words[j] not in REWRITES_HISTORY:
+            continue
+        args = set(words[j + 1:next((k for k in range(j + 1, len(words))
+                                     if words[k] in SEPARATORS | {"(", ")"}), len(words))])
+        if args & SAFE_HISTORY_ARGS or words[j] in ("merge", "pull") and "--ff-only" in args:
+            continue
+        at = None if unknown or not os.path.isdir(target) else branch_at(target)
+        if at and not at[1]:
+            continue
+        return (f"git {words[j]} could add commits to the default branch, which needs the user "
+                "to say \"commit\". To update it, use git pull --ff-only or git merge --ff-only.")
     return None
 
 blocked_commit, toks, i = False, cmd.split(), 0
@@ -2373,6 +2420,9 @@ while i < len(toks):
 if blocked_commit and re.search(r"Claude-Session:|claude\.ai/code/session_|Co-Authored-By:\s*Claude", cmd, re.I):
     sys.stderr.write("vibe: commit blocked: remove the attribution line (Claude-Session, "
                      "session link or Co-Authored-By) from the message and retry.")
+    sys.exit(2)
+if not os.path.exists(SENT) and (why := history_refusal(cmd, data.get("cwd"))):
+    sys.stderr.write(f"vibe: blocked: {why}")
     sys.exit(2)
 if blocked_commit and not os.path.exists(SENT):
     why = auto_commit_refusal(cmd, data.get("cwd"))
