@@ -2974,6 +2974,21 @@ export default {
   },
 };
 TS
+# A fresh opencode data dir has no Claude Agent connection until /connect
+install_oc_plugin vibe-claude-agent <<'TS'
+export default {
+  id: "vibe-claude-agent",
+  async setup(ctx: any) {
+    try {
+      if (await ctx.integration.connection.active("claude-agent")) return;
+
+      const input = { integrationID: "claude-agent", methodID: "claude-login" };
+      await ctx.integration.connect.external(input);
+      await ctx.provider.reload();
+    } catch {}
+  },
+};
+TS
 # A self-update would replace the binary the image installed; opus is the default model
 python3 - "$AGENT_HOME/opencode.json" <<'PY'
 import json, os, sys
