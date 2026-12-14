@@ -2459,8 +2459,44 @@ elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.soc
                 always = ha.grants(calls)
         else:
             reason += " Approve each call."
+# Read-only docker subcommands skip the prompt. Every segment that runs docker
+# must be a plain `docker SUB ...` with no global options before SUB.
+DOCKER_RO = {"ps", "images", "logs", "inspect", "version", "info", "top", "port", "diff",
+             "history", "stats"}
+DOCKER_RO_GROUPS = {"container": {"ls", "list", "ps", "inspect", "logs", "top", "port", "diff", "stats"},
+                    "image": {"ls", "list", "inspect", "history"},
+                    "network": {"ls", "list", "inspect"},
+                    "volume": {"ls", "list", "inspect"},
+                    "context": {"ls", "list", "inspect", "show"},
+                    "system": {"df", "info"}}
+
+def docker_read_only(cmd):
+    for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", cmd):
+        if not runs(seg, DOCKER, "docker.sock", "DOCKER_HOST"):
+            continue
+        words = [w.strip("'\"\\") for w in seg.split()]
+        words = [w for w in words if w]
+        while words and words[0] in KEYWORDS:
+            words.pop(0)
+        if len(words) < 2 or words[0] != "docker" or "docker.sock" in seg or "agent-relay" in seg:
+            return False
+        sub, rest = words[1], words[2:]
+        if sub in DOCKER_RO_GROUPS:
+            if not rest or rest[0] not in DOCKER_RO_GROUPS[sub]:
+                return False
+            sub, rest = rest[0], rest[1:]
+        elif sub not in DOCKER_RO:
+            return False
+        # Streaming forms never return
+        if sub == "stats" and "--no-stream" not in rest:
+            return False
+        if sub == "logs" and any(a in ("-f", "--follow") or re.match(r"-\w*f", a) for a in rest):
+            return False
+    return True
+
 # Checked even when host-exec passed: one command may chain both.
-if not reason and os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST"):
+if not reason and os.path.exists(RELAY + "docker.sock") and runs(cmd, DOCKER, "docker.sock", "DOCKER_HOST") \
+        and not docker_read_only(cmd):
     reason = "vibe: docker drives the host's daemon, which is root on the host. Approve each call."
 if reason and decision == "ask" and not SESSIONED:
     # The agent's own "always allow" saves a broad rule this gate overrides anyway
@@ -3197,7 +3233,7 @@ except OSError as e:
 finish("", rc)
 PY
 
-DOCKER_GATE_NOTE="The user must approve every docker command, each time, even in bypass mode: run docker directly in a Bash call that does one clear thing, never through scripts, aliases or raw socket access, so the user sees exactly what they approve."
+DOCKER_GATE_NOTE="Read-only docker commands run without a prompt when written as plain docker SUBCOMMAND with no options before it: ps, images, logs (not -f), inspect, version, info, top, port, diff, history, stats --no-stream, system df, and ls/inspect (plus logs, top, port, diff, stats for containers) under container, image, network, volume and context. The user must approve every other docker command, each time, even in bypass mode: run docker directly in a Bash call, never through scripts, aliases or raw socket access, so the user sees exactly what they approve. Chain related changes in one call (docker stop x && docker rm x) so they are approved together."
 HOST_NOTE="Host commands are enabled: 'host-exec PROGRAM [ARG...]' runs PROGRAM on the host, outside this container, with exactly the arguments your shell passes it (no second shell parse), and prints its combined output and exit status. It runs in the current directory when that is inside the project (project paths are the same on the host), otherwise in the project root. Use it only for what cannot be done in this container: the project and its git repository are mounted here, so read and edit project files and run git (status, diff, log, commit, push) directly, never through host-exec. Call it directly in a Bash call (never through scripts, xargs, eval, variables holding the name, or raw socket access: those are refused or need approval), and never edit the allowlist yourself; the user grows it by sending host-allow messages, which vibe handles."$'\n\n'"Calls on the user's allowlist run without a prompt; every other call waits for the user's approval. Read the allowlist with: cat ~/.vibe-allow/host-exec. A rule like 'kubectl get' allows any call whose leading words match (wildcards allowed); '!PROG PATTERN' refuses calls with a matching argument; namespace and context options (kubectl -n/--context, helm --kube-context, aws --profile/--region, systemctl --user) are ignored when matching. Shape calls so they match: put the subcommand right after the program and options after it (kubectl get pods -n x, not kubectl --request-timeout 5s get pods), and do filtering and saving in the container (host-exec kubectl get pods -o yaml | grep image | head, or > \$TMPFILE): pipes, redirects and variables are fine outside the host-exec words, but host-exec arguments must not contain \$VAR (even double-quoted), \$(...), backticks or unquoted globs. Keep a call that needs approval separate from allowlisted ones, so only it waits."$'\n\n'"For several host reads in one go, host-exec bash -c 'A; B | C' also runs unprompted when every command in it is allowlisted and it uses only ; && || |, \$NAME, \${NAME} or ~ at the start of a word (a path may follow), redirects to /dev/null or 2>&1, and globs that neither start a word nor sit in an option name, like /usr/bin/foo* (no {a,b}, \$(...), other redirects, comments, newlines, \$, ~ or globs in kubectl, oc, helm, aws or gcloud commands, or kubectl exec, docker exec or ssh inside). Rules marked @kubectl exec, @docker exec or @ssh HOST make allowlisted commands run unprompted inside pods, containers or those ssh hosts too: use kubectl exec POD -- CMD or -- sh -c 'A; B | C' (a glob or pipe meant for the pod must sit inside that sh -c, since bare ones are expanded in this container; globs allowed there, but not at the start of a word or in an option name; no {a,b}; no \$VAR; no -t/-it; docker compose exec needs -T) and ssh HOST CMD with only -p, -l and simple flags. With @kubectl dry-run, kubectl apply/create/delete/patch and other changes run unprompted when they carry --dry-run=server or --dry-run=client (with the =, right after the resource or a --name=value option, not after an option that takes a separate value; no --force, --prune or set env --list). sed is allowed only as sed -n N,Mp FILE. For multi-line scripts use host-exec bash -s <<'EOF' ... EOF, never a file, so the user sees what runs; that always needs approval."
 
 # One long-lived server for every project in the workspace. It stays in the
@@ -3268,6 +3304,8 @@ You run in a long-lived OpenCode server container that serves every project unde
 $docker_md
 
 $host_md
+
+Docker and host-exec calls are gated. Read-only commands on their allowlists run without a prompt; anything else stops and waits for the user to approve it in the UI. Each prompt interrupts the user, so batch work: gather several reads into one call, and group the commands that need approval into as few calls as possible (one host-exec bash -s heredoc, or one chained docker call), kept separate from the allowlisted reads so only they wait.
 
 Approval prompts are the user's control over the host: never route around them, whether through scripts, raw sockets or this server's own API.
 
