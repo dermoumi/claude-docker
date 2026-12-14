@@ -3454,7 +3454,12 @@ EOF
   if [[ -d "$CLAUDE_HOME" ]]; then vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT"); fi
   if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
   if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
-  if [[ -d "$HOME/.ssh" ]]; then vols+=(-v "$HOME/.ssh:/home/dev/.ssh:ro"); fi
+  if [[ -d "$HOME/.ssh" ]]; then
+    vols+=(-v "$HOME/.ssh:/home/dev/.ssh:ro")
+    # A missing source would make docker create a directory
+    touch "$HOME/.ssh/known_hosts"
+    vols+=(-v "$HOME/.ssh/known_hosts:/home/dev/.ssh/known_hosts")
+  fi
   if [[ -f "$HOME/.gitconfig" ]]; then vols+=(-v "$HOME/.gitconfig:/tmp/host_gitconfig:ro"); fi
   if [[ -d "$HOME/.config/gh" ]]; then vols+=(-v "$HOME/.config/gh:/tmp/host_gh_config"); fi
   for i in "${!MOUNT_DIRS[@]}"; do
