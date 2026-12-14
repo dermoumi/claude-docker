@@ -3260,6 +3260,8 @@ Restarting this server updates OpenCode and Claude: docker stop $SERVE_NAME, onc
   else
     host_md="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to serve with -H."
   fi
+  # vibe-serve.md is regenerated every start; standing additions go in the local file
+  [[ -e "$AGENT_HOME/vibe-serve.local.md" ]] || : > "$AGENT_HOME/vibe-serve.local.md"
   cat > "$AGENT_HOME/vibe-serve.md" <<EOF
 You run in a long-lived OpenCode server container that serves every project under $SERVE_WORKSPACE, mounted at the same path as on the host. The user moves sessions between projects and worktrees with /cd; a project's worktrees live in its .w/<branch> directory.
 
@@ -3276,6 +3278,8 @@ Each project keeps its context in .opencode/, shared by all its worktrees. On th
 $MEMORY_NOTE
 
 $GRAPHIFY_NOTE
+
+These server instructions are regenerated on every restart: never edit $AGENT_MOUNT/vibe-serve.md. Put standing instructions for this server in $AGENT_MOUNT/vibe-serve.local.md, which is kept and loaded alongside it.
 EOF
   # nginx in front of opencode: opencode's web UI is embedded in its binary.
   # Cross-site requests could drive the agent with the browser's cookies, so
@@ -3358,7 +3362,7 @@ EOF
   for i in "${!MOUNT_DIRS[@]}"; do
     vols+=(-v "${MOUNT_DIRS[$i]}:${MOUNT_TARGETS[$i]}:${MOUNT_MODES[$i]}")
   done
-  config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\"],\"autoupdate\":false}"
+  config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\",\"$AGENT_MOUNT/vibe-serve.local.md\"],\"autoupdate\":false}"
   docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
   # exec skips the EXIT trap
   rm -rf "$SERVE_PROJECT"
