@@ -2276,7 +2276,7 @@ sys.exit(0)
 PY
 
 cat > "$HOOKS_DIR/commit_guard.py" <<'PY'
-import sys, json, re, os
+import sys, json, re, os, shlex, subprocess
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -2304,6 +2304,44 @@ def push_allowed(args):
     if not BRANCH_RE.match(branch) or branch.startswith("refs/"):
         return False
     return branch not in BLOCKED_BRANCHES
+
+# Repos whose linked worktrees may commit without an explicit "commit" prompt
+AUTO_COMMIT_REPOS = {"claude-docker", "homelab"}
+HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", re.S)
+MOVES_HEAD = {"checkout", "switch", "symbolic-ref", "worktree"}
+
+def git_at(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
+    return r.returncode, r.stdout.strip()
+
+def auto_commit_refusal(cmd, cwd):
+    """None allows the commit, "" falls back to the normal gate, else why it is refused."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        return ""
+    code, common = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code or os.path.basename(os.path.dirname(common)) not in AUTO_COMMIT_REPOS:
+        return ""
+    lex = shlex.shlex(HEREDOC_RE.sub("", cmd), posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        words = list(lex)
+    except ValueError:
+        words = None
+    if words is None or any(w in ("cd", "pushd") or w.startswith("GIT_") for w in words) or any(
+            w == "git" and n.startswith("-") or w in MOVES_HEAD for w, n in zip(words, words[1:] + [""])):
+        return ("auto-commit needs the command to run in the worktree itself: set the shell's "
+                "workdir to it, with no cd, git -C, GIT_* variables or branch switching.")
+    code, git_dir = git_at(cwd, "rev-parse", "--absolute-git-dir")
+    if code or git_dir == common:
+        return ("auto-commit only works in a linked worktree (.w/<branch>); the main checkout "
+                "needs the user to say \"commit\".")
+    code, branch = git_at(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+    code2, default = git_at(cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+    default = default.removeprefix("origin/") if not code2 else ""
+    if code or not branch or branch in ("main", "master", default):
+        return "auto-commit never applies to the default branch or a detached HEAD."
+    return None
 
 blocked_commit, toks, i = False, cmd.split(), 0
 while i < len(toks):
@@ -2337,6 +2375,12 @@ if blocked_commit and re.search(r"Claude-Session:|claude\.ai/code/session_|Co-Au
                      "session link or Co-Authored-By) from the message and retry.")
     sys.exit(2)
 if blocked_commit and not os.path.exists(SENT):
+    why = auto_commit_refusal(cmd, data.get("cwd"))
+    if why is None:
+        sys.exit(0)
+    if why:
+        sys.stderr.write(f"vibe: commit blocked: {why}")
+        sys.exit(2)
     # Approval is turn-scoped: prompt_gate clears the sentinel on the next
     # user message, so one "commit" request authorizes every commit this turn.
     sys.stderr.write("vibe: commit blocked — the user's latest message did not ask "
@@ -2740,6 +2784,7 @@ export default function (pi: any) {
     const r = hook("commit_guard.py", {
       tool_input: { command: event.input.command },
       session_id: ctx.sessionManager.getSessionId(),
+      cwd: ctx.cwd ?? process.cwd(),
     });
     if (r.status === 2) return { block: true, reason: r.stderr };
     const g = gate(event.input.command);
@@ -2793,7 +2838,7 @@ install_oc_plugin() {
 }
 install_oc_plugin vibe-guard <<'TS'
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "..", "vibe-hooks");
@@ -2879,7 +2924,7 @@ export default {
     });
 
     // A thrown error rejects the call, and its message becomes the tool error.
-    await ctx.tool.hook("execute.before", (event: any) => {
+    await ctx.tool.hook("execute.before", async (event: any) => {
       if (["edit", "write", "patch", "apply_patch"].includes(event.tool)) {
         const { path, patch, patchText } = event.input ?? {};
         const r = runHook("gate.py", { tool_input: { file_path: path, patch: patch ?? patchText } });
@@ -2889,9 +2934,15 @@ export default {
         return;
       }
       if (event.tool !== "shell") return;
+      let cwd: string | undefined;
+      try {
+        const base = (await ctx.session.get({ sessionID: event.sessionID })).location.directory;
+        cwd = resolve(base, event.input?.workdir ?? ".");
+      } catch {}
       const r = runHook("commit_guard.py", {
         tool_input: { command: event.input?.command },
         session_id: event.sessionID,
+        cwd,
       });
       if (r.status === 2) throw new Error(r.stderr);
       // --auto and run approve every "ask", so a gated command is refused there
@@ -4090,7 +4141,7 @@ start_server() {
   local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}"
     -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
     -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox" -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
-    -v "$VIBE_HOME/skills:/home/dev/.vibe/skills:ro"
+    -v "$VIBE_HOME/skills:/home/dev/.vibe/skills"
     # What gates the agent stays read-only to it; rules are added with --allow on the host
     -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
     -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
@@ -4727,7 +4778,7 @@ VOLUMES+=(
   -v "$VIBE_HOME/tools:/home/dev/.vibe/tools"
   -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox"
   -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
-  -v "$VIBE_HOME/skills:/home/dev/.vibe/skills:ro"
+  -v "$VIBE_HOME/skills:/home/dev/.vibe/skills"
   -v "$VIBE_DIR:$VIBE_MOUNT"
   -v "$GRAPHIFY_DIR:$GRAPHIFY_MOUNT"
 )
