@@ -75,6 +75,10 @@ usage() {
 Usage: $TOOL [flags] [directory] [-- args...]
 
 Flags:${a_flag}
+  --allow RULE
+        Add RULE to the host-exec allowlist (~/.vibe/allow/host-exec), as a
+        host-allow message would; with no RULE, list the rules. The way to add
+        rules for ocd --serve, whose agents cannot write the allowlist
   -b    Build the container image before starting
   -B    Build with no cache (implies -b)
   -d    Give the agent the host's docker daemon. Every docker command asks
@@ -126,12 +130,19 @@ add_mount() {
   MOUNT_MODES+=("$mode")
 }
 
-# getopts has no long options, so --serve is taken out before it runs
+# getopts has no long options, so --serve and --allow are taken out before it runs
 SERVE=0
+ALLOW=0
+ALLOW_RULE=()
 _args=()
 while (($#)); do
   if [[ "$1" == -- ]]; then
     _args+=("$@")
+    break
+  elif [[ "$1" == --allow ]]; then
+    ALLOW=1
+    shift
+    ALLOW_RULE=("$@")
     break
   elif [[ "$1" == --serve ]]; then
     SERVE=1
@@ -315,6 +326,36 @@ make_agent_home() {
   mkdir -p "$AGENT_HOME"
   [[ -z "$PROFILE" ]] || mkdir -p "$AGENT_HOME/skills" "$DEFAULT_HOME/skills"
 }
+
+# Same checks as a host-allow message, run on the host: one quoted RULE is
+# split like the message, several words are taken as they are. The checks come
+# from this script, not the hooks dir, which agents outside --serve can write.
+if ((ALLOW)); then
+  mkdir -p "$VIBE_HOME/allow"
+  HOST_ALLOW_PY="$(sed -n '/^cat > "$HOOKS_DIR\/host_allow.py" <<.PY.$/,/^PY$/p' "${BASH_SOURCE[0]}" | sed '1d;$d')"
+  if [[ "$HOST_ALLOW_PY" != *"def invalid("* ]]; then
+    echo "Error: could not find host_allow.py in ${BASH_SOURCE[0]}" >&2
+    exit 1
+  fi
+  exec python3 -I - "$HOST_ALLOW_PY" "$VIBE_HOME/allow/host-exec" "${ALLOW_RULE[@]}" <<'PY'
+import shlex, sys, types
+ha = types.ModuleType("host_allow")
+exec(sys.argv[1], ha.__dict__)
+ha.FILE = sys.argv[2]
+args = sys.argv[3:]
+words = shlex.split(args[0]) if len(args) == 1 else args
+if not words:
+    print("\n".join(shlex.join(p) for p in ha.load()) or "no rules yet")
+elif why := ha.invalid(words):
+    sys.exit(f"refused: {why}")
+elif words in ha.load():
+    print(f"already allowed: {shlex.join(words)}")
+else:
+    with open(ha.FILE, "a") as f:
+        f.write(shlex.join(words) + "\n")
+    print(f"allowed: {shlex.join(words)}")
+PY
+fi
 
 # Image build definitions, hoisted so an isolated query (-Q) can build the
 # base image before any project or socket setup runs below.
@@ -2114,6 +2155,9 @@ def suggestions(argv):
 
 def invalid(words):
     # Why a rule may not be saved, else None
+    # One rule per line: a line break would leave the file unreadable, so nothing would run unprompted
+    if any(c in w for w in words for c in "\n\r\0"):
+        return "a rule must fit on one line"
     if os.path.basename(words[0]) in REFUSED or blanket(words):
         return f"'{shlex.join(words)}' would allow any command"
     if words[0].startswith("@") and not any(
@@ -2180,6 +2224,9 @@ if m and os.environ.get("VIBE_AGENT"):
         msg = "vibe: host-exec runs these unprompted: " + (", ".join(rules) or "nothing yet")
     elif why := ha.invalid(words):
         msg = f"vibe: refused, {why}."
+    elif os.environ.get("VIBE_ALLOW_RO"):
+        msg = ("vibe: this server's agents cannot write the allowlist. To add the rule, run on the "
+               f"host: ocd --allow {shlex.quote(shlex.join(words))}")
     else:
         try:
             if words not in ha.load():
@@ -2638,7 +2685,7 @@ import { fileURLToPath } from "node:url";
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "..", "vibe-hooks");
 
 function hook(name: string, payload: object) {
-  return spawnSync("python3", [join(HOOKS, name)], {
+  return spawnSync("/usr/bin/python3", ["-E", "-s", join(HOOKS, name)], {
     input: JSON.stringify(payload),
     encoding: "utf8",
   });
@@ -2735,7 +2782,7 @@ import { fileURLToPath } from "node:url";
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "..", "vibe-hooks");
 
 function runHook(name: string, payload: object) {
-  return spawnSync("python3", [join(HOOKS, name)], {
+  return spawnSync("/usr/bin/python3", ["-E", "-s", join(HOOKS, name)], {
     input: JSON.stringify(payload),
     encoding: "utf8",
   });
@@ -3264,8 +3311,10 @@ start_server() {
     exit 1
   fi
   local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}"
-    -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/allow:/home/dev/.vibe-allow"
-    -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}")
+    -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
+    # What gates the agent stays read-only to it; rules are added with --allow on the host
+    -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
+    -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
   mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools"
   if [[ ! -s "$password_file" ]]; then
     (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
@@ -3303,7 +3352,7 @@ Restarting this server updates OpenCode and Claude: docker stop $SERVE_NAME, onc
     VIBE_HOST_ROOT="$SERVE_WORKSPACE" VIBE_HOST_WORKDIR="$SERVE_WORKSPACE" \
       socat -t 86400 "UNIX-LISTEN:$relay/host.sock,fork,mode=600" \
       "EXEC:python3 -I ${HOST_HANDLER_FILE}" 2>/dev/null &
-    host_md="$HOST_NOTE"
+    host_md="${HOST_NOTE/the user grows it by sending host-allow messages, which vibe handles./the user grows it on the host with ocd --allow RULE, and a host-allow message only tells them that command.}"
   else
     host_md="Host commands are disabled: nothing here can run on the host. If a task truly needs the host, tell the user to serve with -H."
   fi
@@ -3413,13 +3462,15 @@ EOF
   done
   config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\",\"$AGENT_MOUNT/vibe-serve.local.md\"],\"autoupdate\":false}"
   docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
+  # Bytecode a writable session left next to the hooks would load in their place
+  rm -rf "$HOOKS_DIR/__pycache__"
   # exec skips the EXIT trap
   rm -rf "$SERVE_PROJECT"
   echo "$TOOL: serving $SERVE_WORKSPACE at $scheme://$(hostname):$port" >&2
   [[ -n "$tls_conf" ]] || echo "$TOOL: user opencode, password in $password_file" >&2
   exec docker run --rm --name "$SERVE_NAME" -p "${VIBE_SERVE_ADDR:+$VIBE_SERVE_ADDR:}$port:$port" \
     "${vols[@]}" "${EXTRA_ENVS[@]}" -e OPENCODE_PASSWORD \
-    -e VIBE_CAN_ASK=1 -e "VIBE_WORKSPACE=$SERVE_WORKSPACE" -e "WORKDIR=$SERVE_WORKSPACE" \
+    -e VIBE_CAN_ASK=1 -e VIBE_ALLOW_RO=1 -e "VIBE_WORKSPACE=$SERVE_WORKSPACE" -e "WORKDIR=$SERVE_WORKSPACE" \
     -e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER" -e "OPENCODE_CONFIG_CONTENT=$config" \
     "$IMAGE_NAME" bash "$AGENT_MOUNT/vibe-hooks/serve.sh"
 }
