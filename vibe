@@ -3371,7 +3371,8 @@ MSGID_RE = re.compile(r"<[^\s<>'\"\\\\]+>")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 TEMPLATE = (
     "{approver} approved {repo}#{n} at {sha} ({forge}/{repo}/pulls/{n}). You opened it, and this approval "
-    "is the go-ahead to merge it. Squash-merge it pinned to the approved commit, which Forgejo refuses if "
+    "is the go-ahead to merge it. First say in one line here which PR you are about to merge, then merge it "
+    "without waiting for an answer. Squash-merge it pinned to the approved commit, which Forgejo refuses if "
     "the head has moved since: fj api POST /repos/{repo}/pulls/{n}/merge "
     "'{{\"Do\":\"squash\",\"head_commit_id\":\"{sha}\"}}'. Then follow any rollout through to healthy and "
     "report the result; if something fails, say so."
