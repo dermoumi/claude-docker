@@ -4090,10 +4090,11 @@ start_server() {
   local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}"
     -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
     -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox" -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
+    -v "$VIBE_HOME/skills:/home/dev/.vibe/skills:ro"
     # What gates the agent stays read-only to it; rules are added with --allow on the host
     -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
     -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
-  mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools"
+  mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools" "$VIBE_HOME/skills"
   mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets"
   if [[ ! -s "$password_file" ]]; then
     (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
@@ -4718,7 +4719,7 @@ else
     -v "${CLAUDE_STATE}:/home/dev/.local/state/claude"
   )
 fi
-mkdir -p "$VIBE_HOME/allow" "$VIBE_HOME/tools"
+mkdir -p "$VIBE_HOME/allow" "$VIBE_HOME/tools" "$VIBE_HOME/skills"
 mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets"
 VOLUMES+=(
   "${SKILLS_VOL[@]}"
@@ -4726,6 +4727,7 @@ VOLUMES+=(
   -v "$VIBE_HOME/tools:/home/dev/.vibe/tools"
   -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox"
   -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
+  -v "$VIBE_HOME/skills:/home/dev/.vibe/skills:ro"
   -v "$VIBE_DIR:$VIBE_MOUNT"
   -v "$GRAPHIFY_DIR:$GRAPHIFY_MOUNT"
 )
