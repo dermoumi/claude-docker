@@ -2320,7 +2320,8 @@ def git_at(cwd, *args):
     return r.returncode, r.stdout.strip()
 
 def shell_words(cmd):
-    lex = shlex.shlex(HEREDOC_RE.sub("", cmd), posix=True, punctuation_chars=True)
+    # A newline ends a command, but shlex reads it as plain whitespace
+    lex = shlex.shlex(HEREDOC_RE.sub("", cmd).replace("\n", " ; "), posix=True, punctuation_chars=True)
     lex.whitespace_split, lex.commenters = True, ""
     try:
         return list(lex)
@@ -2387,7 +2388,7 @@ def history_refusal(cmd, cwd):
         if at and not at[1]:
             continue
         return (f"git {words[j]} could add commits to the default branch, which needs the user "
-                "to say \"commit\". To update it, use git pull --ff-only or git merge --ff-only.")
+                "to say \"commit\". To update it from origin, use git pull --ff-only.")
     return None
 
 blocked_commit, toks, i = False, cmd.split(), 0
