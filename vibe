@@ -849,6 +849,17 @@ RUN arch="$(dpkg --print-architecture)" \
   && unzip -q /tmp/awscli.zip -d /tmp && /tmp/aws/install \
   && rm -rf /tmp/awscli.zip /tmp/aws
 
+RUN arch="$(dpkg --print-architecture)" \
+  && sops="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/getsops/sops/releases/latest)" \
+  && sops="${sops##*/}" \
+  && curl -fsSLo /usr/local/bin/sops \
+    "https://github.com/getsops/sops/releases/download/$sops/sops-$sops.linux.$arch" \
+  && chmod +x /usr/local/bin/sops \
+  && curl -fsSL https://get.opentofu.org/install-opentofu.sh | sh -s -- --install-method deb \
+  && apt-get update -y \
+  && apt-get install -y --no-install-recommends age ansible \
+  && rm -rf /var/lib/apt/lists/*
+
 ENV USER=dev
 ENV GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no"
 ARG UID=1000
