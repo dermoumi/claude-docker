@@ -3533,9 +3533,11 @@ def handle(repo, n):
     if key in delivered:
         return log(f"{repo}#{n}: already delivered for {sha[:12]}")
     sid = recorded_session(repo, n) or find_session(repo, ref)
-    if not sid:
-        return log(f"{repo}#{n}: dropped, no session has {ref} checked out")
     text = TEMPLATE.format(approver=approver, repo=repo, n=n, sha=sha, forge=FORGE)
+    if not sid:
+        # The opening session is gone; a standing session takes it rather than the approval being lost
+        sid = fixed_session("forgejo", "Forgejo")
+        text = text.replace("You opened it,", f"The session that opened it is gone, so it came here. The branch is {ref},")
     meta = {"source": "forgejo", "repo": repo, "pr": n, "sha": sha}
     oc("POST", f"/session/{sid}/prompt", {"text": text, "delivery": "queue", "metadata": meta})
     # Only after a successful delivery, so a redelivery from Forgejo can retry a failed one
@@ -3561,17 +3563,22 @@ def read_json(path):
         return None
 
 
-def mail_session():
-    """The Mail session, created on first use or after it was archived or removed."""
-    path = os.path.join(MAIL_DIR, "session")
+def fixed_session(name, title):
+    """A standing session, created on first use or after it was archived or removed."""
+    path = os.path.join(WORKSPACE, ".vibe", name, "session")
     sid = live_session((read_json(path) or {}).get("id"))
     if sid:
         return sid
-    created = oc("POST", "/session", {"title": "Mail", "location": {"directory": WORKSPACE}})
+    created = oc("POST", "/session", {"title": title, "location": {"directory": WORKSPACE}})
     sid = (created.get("data") or created)["id"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump({"id": sid}, f)
     return sid
+
+
+def mail_session():
+    return fixed_session("mail", "Mail")
 
 
 def sent_session(m):
