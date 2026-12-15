@@ -71,7 +71,9 @@ usage() {
         clients holding a certificate from that CA instead of a password.
         With forgejo.json or mail.json in ~/.vibe/serve-hooks, port 4098 takes
         webhooks: Forgejo approvals prompt the session that opened the PR, and
-        mail notices go to the session it replies to or a Mail session" \
+        mail notices go to the session it replies to or a Mail session.
+        With container=NAME in ~/.vibe/.ocd-serve-config and NAME running,
+        ocd opens sessions on that serve container instead of its own server" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
         ~/.vibe/opencode-profiles/P instead of ~/.config/opencode and ~/.local/share/opencode"
   cat <<EOF
@@ -1215,6 +1217,58 @@ mkdir -p "$GRAPHIFY_DIR"
 
 write_project_profile "$VIBE_DIR/.vibe-profile"
 read_project_profile "$VIBE_DIR/.vibe-profile"
+
+# Dropping the worktree makes its container useless, and the container must go
+# first anyway to release the mount; $1 is the teardown command, if any.
+offer_worktree_removal() {
+  [[ -n "$WORKTREE" ]] || return 0
+  local answer
+  while read -rp "Type '$WORKTREE_BRANCH' to remove the worktree, or Enter to keep it: " answer \
+    && [[ -n "$answer" && "$answer" != "$WORKTREE_BRANCH" ]]; do
+    echo "Name does not match."
+  done
+  if [[ "$answer" == "$WORKTREE_BRANCH" ]]; then
+    "${@:-true}"
+    git worktree remove "$WORKTREE" 2>/dev/null || rm -rf "$WORKTREE"
+    echo "Worktree '$WORKTREE_BRANCH' removed."
+  fi
+}
+
+# Every OpenCode server sharing the data dir competes to run automations, and a
+# project container cannot see other projects, so attach to the serve one instead.
+OCD_SERVE_CONFIG="$VIBE_HOME/.ocd-serve-config"
+if ((IS_OC && !SERVE && !DOWN && !DEBUG && !QUERY)) && [[ -z "$PROFILE" && -f "$OCD_SERVE_CONFIG" ]]; then
+  ATTACH_TO="$(sed -n 's/^container=//p' "$OCD_SERVE_CONFIG" | tail -n1)"
+  ATTACH_DIR="${WORKTREE:-$TARGET_DIR}"
+  if [[ -z "$ATTACH_TO" ]]; then
+    echo "$TOOL: no container= line in $OCD_SERVE_CONFIG; starting standalone" >&2
+  elif [[ "$(docker inspect -f '{{.State.Running}}' "$ATTACH_TO" 2>/dev/null)" != true ]]; then
+    echo "$TOOL: $ATTACH_TO is not running; starting standalone" >&2
+  elif ! docker exec "$ATTACH_TO" test -d "$ATTACH_DIR"; then
+    echo "$TOOL: $ATTACH_TO cannot see $ATTACH_DIR; starting standalone" >&2
+  else
+    if ((DOCKER_ON || HOST_ON || BUILD || REMOVE_ON_EXIT)) || [[ ${#MOUNT_DIRS[@]} -gt 0 || ${#EXTRA_ENVS[@]} -gt 0 ]]; then
+      echo "$TOOL: attaching to $ATTACH_TO, whose own flags and rules apply; container flags are ignored" >&2
+    fi
+    ATTACH_URL=http://127.0.0.1:4097
+    ATTACH_CMD=(opencode --server "$ATTACH_URL")
+    if [[ ${#EXTRA_ARGS[@]} -eq 0 ]]; then
+      ATTACH_LAST="$(docker exec -w "$ATTACH_DIR" "$ATTACH_TO" opencode api --server "$ATTACH_URL" session.list \
+        --param "directory=$ATTACH_DIR" --param parentID=null --param archived=false --param order=desc \
+        --param limit=50 2>/dev/null | python3 -c '
+import json, sys
+d = sys.argv[1]
+print(next((s["id"] for s in json.load(sys.stdin)["data"] if s["location"]["directory"] == d), ""))
+' "$ATTACH_DIR" 2>/dev/null)" || true
+      [[ "$ATTACH_LAST" == ses_* ]] && ATTACH_CMD+=(-s "$ATTACH_LAST")
+    fi
+    docker exec -it --detach-keys="ctrl-^,ctrl-_" -e COLORTERM -w "$ATTACH_DIR" "$ATTACH_TO" \
+      "${ATTACH_CMD[@]}" "${EXTRA_ARGS[@]}" "$ATTACH_DIR" || true
+    clear
+    offer_worktree_removal
+    exit 0
+  fi
+fi
 
 if [[ -f "$VIBE_DIR/.vibe-shared" ]]; then
   while read -r _sd || [[ -n "$_sd" ]]; do
@@ -5384,16 +5438,4 @@ fi
 
 clear
 
-# Prompt to remove worktree if one was created. Dropping the worktree makes its
-# container useless, and the container must go first anyway to release the mount.
-if [[ -n "$WORKTREE" ]]; then
-  while read -rp "Type '$WORKTREE_BRANCH' to remove the worktree, or Enter to keep it: " answer \
-    && [[ -n "$answer" && "$answer" != "$WORKTREE_BRANCH" ]]; do
-    echo "Name does not match."
-  done
-  if [[ "$answer" == "$WORKTREE_BRANCH" ]]; then
-    teardown_container
-    git worktree remove "$WORKTREE" 2>/dev/null || rm -rf "$WORKTREE"
-    echo "Worktree '$WORKTREE_BRANCH' removed."
-  fi
-fi
+offer_worktree_removal teardown_container
