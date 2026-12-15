@@ -3078,13 +3078,13 @@ export default {
   },
 };
 TS
-install_oc_plugin vibe-cd <<'TS'
+rm -f "$AGENT_HOME/plugins/vibe-cd.ts"
+install_oc_plugin vibe-worktree <<'TS'
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Worktree } from "@opencode/plugin";
 
@@ -3110,10 +3110,6 @@ function getMainCheckout(dir: string) {
   if (!commonDir) throw new Error(`${dir} is not a git repository`);
 
   return dirname(commonDir);
-}
-
-function expandHome(path: string) {
-  return path.replace(/^~(?=\/|$)/, homedir());
 }
 
 function isLink(path: string) {
@@ -3229,37 +3225,8 @@ function listWorktrees(dir: string) {
   return dirs.map((path, i) => ({ directory: path, type: i === 0 ? "root" : "worktree" }));
 }
 
-// VIBE_WORKSPACE, else the parent of the current project
-function getWorkspace(current: string) {
-  const root = process.env.VIBE_WORKSPACE;
-  return realpathSync(root ? expandHome(root) : dirname(getMainCheckout(current)));
-}
-
-function resolveTarget(arg: string, current: string) {
-  const colon = arg.lastIndexOf(":");
-  const dirArg = colon < 0 ? arg : arg.slice(0, colon);
-  const worktreeName = colon < 0 ? undefined : arg.slice(colon + 1);
-  let dir = current;
-  if (dirArg) {
-    const workspace = getWorkspace(current);
-    const path = resolve(workspace, expandHome(dirArg));
-    if (!existsSync(path) || !statSync(path).isDirectory()) {
-      throw new Error(`no such directory: ${path}`);
-    }
-
-    dir = realpathSync(path);
-    if (dir !== workspace && !dir.startsWith(workspace + "/")) {
-      throw new Error(`${dir} is outside the workspace ${workspace}`);
-    }
-  }
-  if (worktreeName === undefined) return dir;
-
-  const main = getMainCheckout(dir);
-  return worktreeName ? createWorktree(main, worktreeName) : main;
-}
-
 export default {
-  id: "vibe-cd",
+  id: "vibe-worktree",
   async setup(ctx: any) {
     await ctx.worktree.transform((editor: any) => {
       editor.add({
@@ -3275,23 +3242,6 @@ export default {
         },
         async list(sourceDirectory: string) {
           return listWorktrees(sourceDirectory);
-        },
-      });
-    });
-
-    // No note after the move: a synthetic message would wake the model
-    await ctx.command.transform((editor: any) => {
-      editor.add({
-        name: "cd",
-        description: "move this session: <dir>, <dir>:<worktree>, :<worktree>, or :",
-        execute: async ({ sessionID, prompt }: any) => {
-          const arg = prompt.text.trim();
-          if (!arg) throw new Error("usage: /cd <dir> | <dir>:<worktree> | :<worktree> | :");
-
-          const session = await ctx.session.get({ sessionID });
-          const current = session.location.directory;
-          const directory = resolveTarget(arg, current);
-          if (directory !== current) await ctx.session.move({ sessionID, directory });
         },
       });
     });
@@ -4329,7 +4279,7 @@ Restarting this server updates OpenCode and Claude: docker stop $SERVE_NAME, onc
   # vibe-serve.md is regenerated every start; standing additions go in the local file
   [[ -e "$AGENT_HOME/vibe-serve.local.md" ]] || : > "$AGENT_HOME/vibe-serve.local.md"
   cat > "$AGENT_HOME/vibe-serve.md" <<EOF
-You run in a long-lived OpenCode server container that serves every project under $SERVE_WORKSPACE, mounted at the same path as on the host. The user moves sessions between projects and worktrees with /cd; a project's worktrees live in its .w/<branch> directory.
+You run in a long-lived OpenCode server container that serves every project under $SERVE_WORKSPACE, mounted at the same path as on the host. A project's worktrees live in its .w/<branch> directory.
 
 $docker_md
 
