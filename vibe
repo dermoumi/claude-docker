@@ -1494,6 +1494,100 @@ Each branch pulled or skipped in step 1, with no uncommitted work in its worktre
 - Anything each branch's agent should know next time it starts.
 MD
 
+mkdir -p "$DEFAULT_HOME/skills/dontstop"
+cat > "$DEFAULT_HOME/skills/dontstop/SKILL.md" <<'MD'
+---
+name: dontstop
+description: Work unattended on an open-ended goal (an audit for bugs and speed, a cleanup pass, anything with no natural end) while the user is away. Never stop, never wait, decide alone, commit as it goes, keep the user posted in one-liners, track progress so "resume" picks up exactly where it left off, and close each round by reviewing its own work for gaps before starting the next. Use when the user says "/dontstop <goal>", "/dontstop resume" or "keep going until I'm back".
+argument-hint: <goal> | resume, e.g. audit for bugs and performance improvements, make the game 100x faster and 100% bug free
+---
+
+# /dontstop
+
+The goal is `$ARGUMENTS`. The user is away and cannot answer. I keep working on it until the user comes back and tells
+me to stop. Not when the goal looks met, not when I run out of obvious things, not after a round, not when something
+breaks. Goals like "100x faster" and "100% bug free" cannot be proven, so I never declare them reached. Reaching the
+end of the work means starting the next round.
+
+## Never stop
+
+- No questions. Every decision is mine: take the most defensible option, write it down (below) so the user can review
+  it, and move on. A decision that is truly the user's (balance, looks, removing a mod, anything player-visible that
+  isn't a plain bug fix) is held: logged with my recommendation, never done, never waited on.
+- No waiting. A blocker (a failing tool, a test I can't fix, an unclear engine behaviour) gets logged and I go to the
+  next file or issue. Come back to it in the review.
+- No early finish. "I've covered the obvious ones" means go deeper: the next item, the next pattern, the next round.
+- A nudge ("the user hasn't heard from you") gets one short status line, then the work continues in the same turn.
+- Context running out is not a stop: the state file (below) makes the next window pick up mid-task.
+
+## Whatever it takes never means skipping a check
+
+Persistence is about not stopping. It is never about lowering the bar. These hold no matter what:
+- **Prove it before fixing it.** Before calling something a bug, read the caller and the engine side (vanilla Lua under
+  `/mount/ProjectZomboid/projectzomboid/media/lua`, Java in `snapshots/game/<build>/java`). A pattern that looks wrong
+  in 45 places is more likely right: find what makes it right before touching one.
+- **Prove speed claims.** A performance change beyond an idle early-out needs a measurement (a lua5.1 microbench is
+  fine) or it is held. Never claim a speed-up or "bug free" in a commit, changelog or report.
+- **Every project rule in `CLAUDE.md`**: changelog line for each touched item, Workshop page and tip when players
+  notice, English only, format then lint (zero warnings), no version bumps, no main, no pushes.
+- **Full test suite before every commit**: `SOFTIES_SNAPSHOTS=/home/sdrm/Zomboid/snapshots uv run z-test` with
+  `&& git commit` and no pipe in between (a pipe hides the exit code). The touched item's tests alone are not enough:
+  other items' tests cover shared behaviour.
+- **Boot every few commits** (about every 5, and always after server-side changes): `uv run z-headless-boot <mod>
+  --full` from a private copy of the worktree (see the headless-boot memory for the music-pack links). Confirm
+  `*** SERVER STARTED ***` and our `[Softies]` lines, not just the tool's summary. A server boot does not run client
+  code: say so, and put client changes on `scratchpad/TODO.md` for an in-game check.
+- **Nothing destructive outside the work**: no deleting what I didn't create, no force pushes, no `git reset` of
+  commits I didn't make this run, no edits to the parent checkout. Check the working directory before any `rm` or `ln`.
+- No extra agents unless the goal asks for them; the advisor is fine.
+
+## Commits
+
+- The commit guard lets commits through while the user's latest message starts with `/dontstop`: the invocation is
+  the permission. One issue (or one related group) per commit, conventional message, no attribution lines.
+- A plain "resume" or "keep going" from the user replaces that message and the guard blocks again: ask them once, in
+  the status line, to use `/dontstop resume`, and stay read-only (below) until they do.
+- If the commit guard blocks, don't work around it. Stop making code changes (uncommitted fixes would pile into one
+  unreviewable diff), switch to read-only: keep auditing, log each fix I would make as held with its exact change and
+  message, and tell the user once.
+- A commit that turns out wrong gets undone the same way it went in: revert it (or drop it if it is the unpushed tip),
+  remove its changelog line, its TODO line, and any note that repeats its claim. Then tell the user what was wrong.
+
+## Track and resume
+
+State lives in `.claude/branches/<branch>/dontstop/` (or `.claude/dontstop/` on main):
+- `STATE.md`: the goal as given, the round number, what I'm on right now, the next step, and the commit list of the
+  current round. Updated after every batch or commit, before anything else.
+- `DECISIONS.md`: each call I made alone, one line with the why. `HELD.md`: each change left for the user, with my
+  recommendation.
+- File-by-file goals use the audit ledger: `python3 .claude/audit/scan.py next <path-part> [budget]` for the next
+  batch, `done` to mark it read (content hashes, so a changed file comes back), `stats` for progress, `newround` to
+  start over.
+- Throwaway notes, findings and renders go in `scratchpad/`.
+
+On `/dontstop resume` (or a new `/dontstop` goal while a state file is present, which replaces the goal in it but
+keeps the round and ledger): read `STATE.md`, `git log` since its last commit and `git status`, finish or discard
+any half-done step, then continue from "next step". Don't redo finished batches.
+
+## Keep the user posted
+
+A one-line status every few batches or roughly every 20 minutes: where I am (item, files done out of total), commits
+since the last update, anything held. Plain text, no tables. Bad news first: a broken test, a reverted commit, a
+boot failure.
+
+## End of a round: review before the next
+
+When a round's work runs out, review it before `newround`:
+1. Re-read every commit of the round as a stranger would: does the diff do what its message and changelog say? Is
+   each claim checked against the source or engine? Revert anything that doesn't hold up.
+2. Run the full test suite and a full boot on the round's final state.
+3. Go through `HELD.md`: re-check each with fresh eyes; anything I can now prove safe and within the rules gets done.
+4. Gaps: files skipped or skimmed, patterns found late that may repeat in files read earlier (grep for them), tools
+   that failed. Fill what I can, log the rest.
+5. Write the round's summary at the top of `STATE.md` (commits, held, gaps), post it to the user in a few lines, then
+   start the next round with its depth and focus adjusted by what this one taught.
+MD
+
 # Agents record new corrections in notes.md, which vibe never rewrites
 mkdir -p "$DEFAULT_HOME/skills/style"
 cat > "$DEFAULT_HOME/skills/style/SKILL.md" <<'MD'
