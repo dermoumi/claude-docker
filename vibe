@@ -919,6 +919,9 @@ RUN arch="$(dpkg --print-architecture)" \
   && curl -fsSLo /usr/local/bin/sops \
     "https://github.com/getsops/sops/releases/download/$sops/sops-$sops.linux.$arch" \
   && chmod +x /usr/local/bin/sops \
+  && helm="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/helm/helm/releases/latest)" \
+  && curl -fsSL "https://get.helm.sh/helm-${helm##*/}-linux-$arch.tar.gz" \
+    | tar -xzf - -C /usr/local/bin --strip-components=1 "linux-$arch/helm" \
   && curl -fsSL https://get.opentofu.org/install-opentofu.sh | sh -s -- --install-method deb \
   && glab="$(curl -fsSL https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases/permalink/latest \
     | sed -n 's/.*"tag_name":"v\([^"]*\)".*/\1/p')" \
@@ -4289,7 +4292,7 @@ Docker and host-exec calls are gated. Read-only commands on their allowlists run
 
 Approval prompts are the user's control over the host: never route around them, whether through scripts, raw sockets or this server's own API.
 
-kubectl, argocd, aws, gh, glab, sops, age, tofu, ansible and jq are installed in this container. If a task needs another tool, install it here yourself (apt, pipx, npm, release binaries) without asking; installs vanish when the server is rebuilt, so mention any you needed and the user may add them to the vibe image. If a credential is missing, tell the user instead of working around it.
+kubectl, helm, argocd, aws, gh, glab, sops, age, tofu, ansible and jq are installed in this container. If a task needs another tool, install it here yourself (apt, pipx, npm, release binaries) without asking; installs vanish when the server is rebuilt, so mention any you needed and the user may add them to the vibe image. If a credential is missing, tell the user instead of working around it.
 
 Each project keeps its context in .opencode/, shared by all its worktrees. On the project's default branch, BACKLOG.md and PROGRESS.md at .opencode/ root are the project-wide files. On any other branch, keep them in .opencode/branches/<branch>/ (slashes become dashes) and read the root ones for global context. MEMORY.md and .opencode/memory/ are shared.
 
