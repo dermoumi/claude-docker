@@ -1371,7 +1371,7 @@ read -r -d '' DEFAULT_RULES <<'RULES' || true
 - If deviating from the plan, stop and discuss first.
 - Small steps: max ~300 lines per step, one reviewable commit each. Ask before the next.
 - Comments: max 2 lines, only when why isn't obvious; prefer none. No decorative comments, banners, ASCII art, em dashes, or emoji.
-- NEVER commit unless the user explicitly says "commit". Suggest a conventional commit message instead. One approval ≠ blanket permission.
+- NEVER commit unless the user explicitly says "commit" or starts the prompt with the sync or dontstop skill (/sync, /skill:sync or @sync). Suggest a conventional commit message instead. One approval ≠ blanket permission.
 - Only push task branches, as `git push [-u] origin <branch>`. Never push to main/master; every other push form is blocked.
 - Never put attribution in commit messages or PR descriptions: no Claude-Session or session links, no Co-Authored-By, no generated-with notes.
 - Stay on the current git branch unless explicitly told otherwise. Never create or switch to a branch on your own.
@@ -1461,7 +1461,7 @@ argument-hint: <branch> [<branch> ...]
 Runs on the current branch, normally main; "the current branch" below is that branch. Branch agents work in
 `.w/<branch>` worktrees.
 
-Running `/sync` is the user's approval for the fast-forwards and branch updates below: don't ask for "commit".
+Running `/sync` is the user's approval for the fast-forwards, branch updates and commits below: don't ask for "commit".
 Every check still has to pass first. Never push.
 
 If the project has its own merge procedure (a skill such as `/coordinate merge`, or steps in CLAUDE.md or
@@ -2282,6 +2282,11 @@ SENT = "/tmp/vibe-commit-approved-" + re.sub(r"\W", "", str(data.get("session_id
 # Background agents report back as injected prompts; they are not a new user turn.
 if prompt.startswith("<task-notification>"):
     sys.exit(0)
+# A mail notice quotes sender-chosen text, so it never approves a commit
+if prompt.startswith("Mail notice (webhook)"):
+    try: os.remove(SENT)
+    except OSError: pass
+    sys.exit(0)
 m = re.fullmatch(r"host-allow(?:\s+(.*))?", prompt.strip(), re.S)
 if m and os.environ.get("VIBE_AGENT"):
     import host_allow as ha
@@ -2323,7 +2328,11 @@ if m and os.environ.get("VIBE_AGENT"):
     except OSError: pass
     print(json.dumps({"decision": "block", "reason": msg}))
     sys.exit(0)
-if re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I):
+# Opening a prompt with one of these skills approves its commits for the turn:
+# /name in Claude Code, /skill:name in pi, @name in OpenCode
+COMMIT_SKILLS = {"sync", "dontstop"}
+skill = re.match(r"(?:/(?:skill:)?|@)([\w.-]+)(?=\s|$)", prompt)
+if re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I) or skill and skill.group(1) in COMMIT_SKILLS:
     try: open(SENT, "w").close()
     except Exception: pass
 else:
@@ -2493,7 +2502,8 @@ if blocked_commit and not os.path.exists(SENT):
     # user message, so one "commit" request authorizes every commit this turn.
     sys.stderr.write("vibe: commit blocked — the user's latest message did not ask "
                      "for a commit (Personal Rules: never commit unless explicitly "
-                     "told). Suggest a conventional-commit message and wait.")
+                     "told, or the prompt starts with a commit-approving skill). "
+                     "Suggest a conventional-commit message and wait.")
     sys.exit(2)
 sys.exit(0)
 PY
