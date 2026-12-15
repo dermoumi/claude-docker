@@ -2450,7 +2450,8 @@ except Exception:
 cmd = (data.get("tool_input") or {}).get("command") or ""
 SENT = "/tmp/vibe-commit-approved-" + re.sub(r"\W", "", str(data.get("session_id")))
 
-SEPARATORS = {"&&", "||", ";", "|", "&"}
+PUNCTUATION = ";|&()<>`"
+REDIRECT_RE = re.compile(r"[<>]+[&|]?|&>>?")
 SAFE_PUSH_FLAGS = {"-u", "--set-upstream"}
 # Global git flags whose value is a separate token; skip it or it
 # masquerades as the subcommand (`git -C /repo push` would pass unchecked).
@@ -2475,10 +2476,17 @@ def push_allowed(args):
 FORGE_HOST = r"(?:git@)?forge\.home\.dermoumi\.com"
 AUTO_COMMIT_ORIGIN = re.compile(rf"(?:(?:ssh|https)://{FORGE_HOST}(?::\d+)?/|{FORGE_HOST}:)8sq/[\w-][\w.-]*?(?:\.git)?/?",
                                 re.ASCII)
-HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", re.S)
+# The opener line's tail is kept: it can hold more commands
+HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?(\w+)['\"]?([^\n]*)(?<!\\)\n(?:.*?\n)??\s*\1\b", re.S)
+CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+SUBSTITUTION_RE = re.compile(r"(?<!\\)`|\$\(")
+# Unstripped heredocs and $'..' quoting, which shlex misreads
+MISREAD_RE = re.compile(r"(?<!<)<<(?!<)|\$'")
 MOVES_HEAD = {"checkout", "switch", "symbolic-ref", "worktree"}
 MOVES_DIR = {"cd", "pushd"}
 SHELLS = {"sh", "bash", "zsh", "dash", "eval", "xargs", "env", "exec", "source"}
+RUNS_QUOTED = SHELLS | {"ksh", "fish", "busybox", "su", "ssh", "script", "watch", "parallel",
+                        "flock", "runuser", "sg", "nsenter", "chroot", "doas"}
 REWRITES_HISTORY = {"merge", "rebase", "cherry-pick", "revert", "am", "pull"}
 SAFE_HISTORY_ARGS = {"--abort", "--quit"}
 
@@ -2487,14 +2495,67 @@ def git_at(cwd, *args):
     r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env)
     return r.returncode, r.stdout.strip()
 
-def shell_words(cmd):
+def is_separator(word):
+    return bool(word) and set(word) <= set(PUNCTUATION)
+
+def drop_redirects(words):
+    out, i = [], 0
+    while i < len(words):
+        if REDIRECT_RE.fullmatch(words[i]):
+            if out and out[-1].isdigit():
+                out.pop()
+            i += 1 if i + 1 < len(words) and is_separator(words[i + 1]) else 2
+            continue
+        out.append(words[i])
+        i += 1
+    return out
+
+def one_line(text):
     # A newline ends a command, but shlex reads it as plain whitespace
-    lex = shlex.shlex(HEREDOC_RE.sub("", cmd).replace("\n", " ; "), posix=True, punctuation_chars=True)
+    return CONTINUATION_RE.sub(r"\1", text).replace("\n", " ; ")
+
+def shell_words(cmd):
+    lex = shlex.shlex(one_line(HEREDOC_RE.sub(r" \2", cmd)), posix=True, punctuation_chars=PUNCTUATION)
     lex.whitespace_split, lex.commenters = True, ""
     try:
-        return list(lex)
+        return drop_redirects(list(lex))
     except ValueError:
         return None
+
+def raw_words(text):
+    """Words with quoting ignored, for text that a shell will parse again."""
+    text = re.sub(r"['\"\\]", "", one_line(text))
+    return drop_redirects(re.findall(r"[;|&()<>`]+|[^\s;|&()<>`]+", text))
+
+def scan_git(words):
+    """(has a disallowed push, has a commit)"""
+    bad_push = commit = False
+    i = 0
+    while i < len(words):
+        if words[i].split("/")[-1] != "git":
+            i += 1
+            continue
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in VALUE_FLAGS else 1
+        if i >= len(words) or is_separator(words[i]):
+            continue
+        end = next((k for k in range(i + 1, len(words)) if is_separator(words[k])), len(words))
+        bad_push |= words[i] == "push" and not push_allowed(words[i + 1:end])
+        commit |= words[i] == "commit"
+        i = end
+    return bad_push, commit
+
+def scan_command(cmd):
+    words = shell_words(cmd)
+    # An apostrophe in a comment would quote the commands after it
+    if (words is None or MISREAD_RE.search(HEREDOC_RE.sub(r" \2", cmd))
+            or any(w.startswith("#") or w.split("/")[-1] in RUNS_QUOTED for w in words)):
+        return scan_git(raw_words(cmd))
+    # Double quotes still run $(...) and backticks
+    nested = [raw_words(w) for w in words if SUBSTITUTION_RE.search(w)]
+    found = [scan_git(w) for w in (words, *nested)]
+    return any(push for push, _ in found), any(commit for _, commit in found)
 
 def hides_target(words):
     # Nested shells hide a cd inside one quoted word, so they count too
@@ -2552,7 +2613,7 @@ def history_refusal(cmd, cwd):
         if j >= len(words) or words[j] not in REWRITES_HISTORY:
             continue
         args = set(words[j + 1:next((k for k in range(j + 1, len(words))
-                                     if words[k] in SEPARATORS | {"(", ")"}), len(words))])
+                                     if is_separator(words[k])), len(words))])
         if args & SAFE_HISTORY_ARGS or words[j] in ("merge", "pull") and "--ff-only" in args:
             continue
         at = None if unknown or not os.path.isdir(target) else branch_at(target)
@@ -2562,31 +2623,11 @@ def history_refusal(cmd, cwd):
                 "to say \"commit\". To update it from origin, use git pull --ff-only.")
     return None
 
-blocked_commit, toks, i = False, cmd.split(), 0
-while i < len(toks):
-    if toks[i] == "git" or toks[i].endswith("/git"):
-        j = i + 1
-        while j < len(toks) and toks[j].startswith("-"):
-            if toks[j] in VALUE_FLAGS:
-                j += 1
-            j += 1
-        if j < len(toks):
-            sub = toks[j]
-            args, k = [], j + 1
-            while k < len(toks) and toks[k] not in SEPARATORS:
-                args.append(toks[k])
-                k += 1
-            if sub == "push" and not push_allowed(args):
-                sys.stderr.write("vibe: push blocked — only `git push [-u] origin "
-                                 "<task-branch>` (never main) is allowed by policy.")
-                sys.exit(2)
-            if sub == "commit":
-                blocked_commit = True
-            i = k
-            continue
-        i = j + 1
-        continue
-    i += 1
+bad_push, blocked_commit = scan_command(cmd)
+if bad_push:
+    sys.stderr.write("vibe: push blocked — only `git push [-u] origin "
+                     "<task-branch>` (never main) is allowed by policy.")
+    sys.exit(2)
 
 # Claude Code injects session links even with attribution disabled in settings
 if blocked_commit and re.search(r"Claude-Session:|claude\.ai/code/session_|Co-Authored-By:\s*Claude", cmd, re.I):
