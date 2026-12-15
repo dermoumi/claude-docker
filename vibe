@@ -1499,7 +1499,7 @@ cat > "$DEFAULT_HOME/skills/dontstop/SKILL.md" <<'MD'
 ---
 name: dontstop
 description: Work unattended on an open-ended goal (an audit for bugs and speed, a cleanup pass, anything with no natural end) while the user is away. Never stop, never wait, decide alone, commit as it goes, keep the user posted in one-liners, track progress so "resume" picks up exactly where it left off, and close each round by reviewing its own work for gaps before starting the next. Use when the user says "/dontstop <goal>", "/dontstop resume" or "keep going until I'm back".
-argument-hint: <goal> | resume, e.g. audit for bugs and performance improvements, make the game 100x faster and 100% bug free
+argument-hint: <goal> | resume, e.g. audit for bugs and performance improvements, make it 100x faster and 100% bug free
 ---
 
 # /dontstop
@@ -1512,31 +1512,35 @@ end of the work means starting the next round.
 ## Never stop
 
 - No questions. Every decision is mine: take the most defensible option, write it down (below) so the user can review
-  it, and move on. A decision that is truly the user's (balance, looks, removing a mod, anything player-visible that
-  isn't a plain bug fix) is held: logged with my recommendation, never done, never waited on.
-- No waiting. A blocker (a failing tool, a test I can't fix, an unclear engine behaviour) gets logged and I go to the
+  it, and move on. A decision that is truly the user's (behaviour or looks users would notice, removing a feature, a
+  new dependency, anything that isn't a plain bug fix) is held: logged with my recommendation, never done, never
+  waited on.
+- No waiting. A blocker (a failing tool, a test I can't fix, unclear library behaviour) gets logged and I go to the
   next file or issue. Come back to it in the review.
-- No early finish. "I've covered the obvious ones" means go deeper: the next item, the next pattern, the next round.
+- No early finish. "I've covered the obvious ones" means go deeper: the next file, the next pattern, the next round.
 - A nudge ("the user hasn't heard from you") gets one short status line, then the work continues in the same turn.
 - Context running out is not a stop: the state file (below) makes the next window pick up mid-task.
 
 ## Whatever it takes never means skipping a check
 
 Persistence is about not stopping. It is never about lowering the bar. These hold no matter what:
-- **Prove it before fixing it.** Before calling something a bug, read the caller and the engine side (vanilla Lua under
-  `/mount/ProjectZomboid/projectzomboid/media/lua`, Java in `snapshots/game/<build>/java`). A pattern that looks wrong
-  in 45 places is more likely right: find what makes it right before touching one.
-- **Prove speed claims.** A performance change beyond an idle early-out needs a measurement (a lua5.1 microbench is
-  fine) or it is held. Never claim a speed-up or "bug free" in a commit, changelog or report.
-- **Every project rule in `CLAUDE.md`**: changelog line for each touched item, Workshop page and tip when players
-  notice, English only, format then lint (zero warnings), no version bumps, no main, no pushes.
-- **Full test suite before every commit**: `SOFTIES_SNAPSHOTS=/home/sdrm/Zomboid/snapshots uv run z-test` with
-  `&& git commit` and no pipe in between (a pipe hides the exit code). The touched item's tests alone are not enough:
-  other items' tests cover shared behaviour.
-- **Boot every few commits** (about every 5, and always after server-side changes): `uv run z-headless-boot <mod>
-  --full` from a private copy of the worktree (see the headless-boot memory for the music-pack links). Confirm
-  `*** SERVER STARTED ***` and our `[Softies]` lines, not just the tool's summary. A server boot does not run client
-  code: say so, and put client changes on `scratchpad/TODO.md` for an in-game check.
+- **Find the project's checks first.** Before the first change, read the project's CLAUDE.md, AGENTS.md, README and
+  build files (package.json scripts, Makefile, justfile, pyproject.toml, Cargo.toml, CI workflows) for its test, lint,
+  format, build and smoke commands. Write them in `STATE.md`. With no test suite at all, say so in the first status
+  line, log it as a gap, run whatever build and lint exist, and hold any change those can't cover.
+- **Prove it before fixing it.** Before calling something a bug, read the caller and the code it relies on (library or
+  framework source when it is available). A pattern that looks wrong in 45 places is more likely right: find what makes
+  it right before touching one.
+- **Prove speed claims.** A performance change beyond an idle early-out needs a measurement (a microbenchmark is fine)
+  or it is held. Never claim a speed-up or "bug free" in a commit, changelog or report.
+- **Every project rule** in its CLAUDE.md or AGENTS.md (changelog entries, docs, formatting, lint with zero warnings,
+  language), plus: no version bumps, no pushes.
+- **Full test suite before every commit**, with `&& git commit` and no pipe in between (a pipe hides the exit code).
+  Format and lint first when the project has them. The touched module's tests alone are not enough: other tests cover
+  shared behaviour.
+- **The heavier check every few commits** (about every 5, and always after changes to startup, config or wiring): the
+  project's build, boot, end-to-end or integration run, whichever it has. Confirm success from its own output, not
+  just a summary line. Code no automated check exercises gets a line on `scratchpad/TODO.md` for a manual check.
 - **Nothing destructive outside the work**: no deleting what I didn't create, no force pushes, no `git reset` of
   commits I didn't make this run, no edits to the parent checkout. Check the working directory before any `rm` or `ln`.
 - No extra agents unless the goal asks for them; the advisor is fine.
@@ -1555,15 +1559,16 @@ Persistence is about not stopping. It is never about lowering the bar. These hol
 
 ## Track and resume
 
-State lives in `.claude/branches/<branch>/dontstop/` (or `.claude/dontstop/` on main):
-- `STATE.md`: the goal as given, the round number, what I'm on right now, the next step, and the commit list of the
-  current round. Updated after every batch or commit, before anything else.
+State lives in the project's agent context directory, the one it already uses (`.opencode/` or `.claude/`):
+`<dir>/branches/<branch>/dontstop/` on a branch (slashes become dashes), `<dir>/dontstop/` on the default branch.
+- `STATE.md`: the goal as given, the project's check commands, the round number, what I'm on right now, the next
+  step, and the commit list of the current round. Updated after every batch or commit, before anything else.
 - `DECISIONS.md`: each call I made alone, one line with the why. `HELD.md`: each change left for the user, with my
   recommendation.
-- File-by-file goals use the audit ledger: `python3 .claude/audit/scan.py next <path-part> [budget]` for the next
-  batch, `done` to mark it read (content hashes, so a changed file comes back), `stats` for progress, `newround` to
-  start over.
-- Throwaway notes, findings and renders go in `scratchpad/`.
+- `LEDGER.md` for file-by-file goals: one line per file in scope with its `git hash-object` when read, so a file that
+  changed since comes back. Work in batches; a new round clears the marks. If the project ships its own audit ledger
+  tool, use that instead.
+- Throwaway notes, findings and renders go in the session's scratchpad.
 
 On `/dontstop resume` (or a new `/dontstop` goal while a state file is present, which replaces the goal in it but
 keeps the round and ledger): read `STATE.md`, `git log` since its last commit and `git status`, finish or discard
@@ -1571,16 +1576,16 @@ any half-done step, then continue from "next step". Don't redo finished batches.
 
 ## Keep the user posted
 
-A one-line status every few batches or roughly every 20 minutes: where I am (item, files done out of total), commits
+A one-line status every few batches or roughly every 20 minutes: where I am (area, files done out of total), commits
 since the last update, anything held. Plain text, no tables. Bad news first: a broken test, a reverted commit, a
-boot failure.
+failed build.
 
 ## End of a round: review before the next
 
-When a round's work runs out, review it before `newround`:
+When a round's work runs out, review it before starting the next:
 1. Re-read every commit of the round as a stranger would: does the diff do what its message and changelog say? Is
-   each claim checked against the source or engine? Revert anything that doesn't hold up.
-2. Run the full test suite and a full boot on the round's final state.
+   each claim checked against the source? Revert anything that doesn't hold up.
+2. Run the full test suite and the heavier check on the round's final state.
 3. Go through `HELD.md`: re-check each with fresh eyes; anything I can now prove safe and within the rules gets done.
 4. Gaps: files skipped or skimmed, patterns found late that may repeat in files read earlier (grep for them), tools
    that failed. Fill what I can, log the rest.
