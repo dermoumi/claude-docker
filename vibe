@@ -4079,8 +4079,14 @@ def handle_merged(repo, n):
     pr = forge(f"/repos/{repo}/pulls/{n}")
     # Approvers only: never the agent itself, and nobody else's login reaches the prompt
     merger = (pr.get("merged_by") or {}).get("login")
-    if not pr.get("merged") or (pr.get("user") or {}).get("login") != AUTHOR or merger not in APPROVERS:
-        return log(f"{repo}#{n}: merge not announced, not the agent's PR or not merged by an approver")
+    if not pr.get("merged"):
+        return log(f"{repo}#{n}: merge not announced, not merged")
+    if (pr.get("user") or {}).get("login") != AUTHOR:
+        return log(f"{repo}#{n}: merge not announced, not the agent's PR")
+    if merger == AUTHOR:
+        return log(f"{repo}#{n}: merge not announced, the agent merged it itself")
+    if merger not in APPROVERS:
+        return log(f"{repo}#{n}: merge not announced, not merged by an approver")
     label, key = f"{repo}#{n} merge", ("merged", repo.lower(), n)
     if key in delivered:
         return log(f"{label}: already delivered")
