@@ -2471,8 +2471,10 @@ def push_allowed(args):
         return False
     return branch not in BLOCKED_BRANCHES
 
-# Repos whose linked worktrees may commit without an explicit "commit" prompt
-AUTO_COMMIT_REPOS = {"claude-docker", "homelab"}
+# Repos whose linked worktrees may commit without an explicit "commit" prompt: the 8sq org on the forge
+FORGE_HOST = r"(?:git@)?forge\.home\.dermoumi\.com"
+AUTO_COMMIT_ORIGIN = re.compile(rf"(?:(?:ssh|https)://{FORGE_HOST}(?::\d+)?/|{FORGE_HOST}:)8sq/[\w-][\w.-]*?(?:\.git)?/?",
+                                re.ASCII)
 HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", re.S)
 MOVES_HEAD = {"checkout", "switch", "symbolic-ref", "worktree"}
 MOVES_DIR = {"cd", "pushd"}
@@ -2513,7 +2515,10 @@ def auto_commit_refusal(cmd, cwd):
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         return ""
     code, common = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if code or os.path.basename(os.path.dirname(common)) not in AUTO_COMMIT_REPOS:
+    # The pushurl counts too: both must name the repo as forge 8sq. Origin is agent-editable: a guardrail only
+    urls = [git_at(cwd, "remote", "get-url", *flag, "--all", "origin") for flag in ((), ("--push",))]
+    if code or any(c or not u or not all(AUTO_COMMIT_ORIGIN.fullmatch(x) for x in u.splitlines())
+                   for c, u in urls):
         return ""
     words = shell_words(cmd)
     if hides_target(words) or any(w.split("/")[-1] == "git" and n.startswith("-") or w in MOVES_HEAD
