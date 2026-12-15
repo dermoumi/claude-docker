@@ -2540,7 +2540,8 @@ def scan_git(words):
             i += 2 if words[i] in VALUE_FLAGS else 1
         if i >= len(words) or is_separator(words[i]):
             continue
-        end = next((k for k in range(i + 1, len(words)) if is_separator(words[k])), len(words))
+        end = next((k for k in range(i + 1, len(words))
+                    if is_separator(words[k]) or words[k].startswith("#")), len(words))
         bad_push |= words[i] == "push" and not push_allowed(words[i + 1:end])
         commit |= words[i] == "commit"
         i = end
