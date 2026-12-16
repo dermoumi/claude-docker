@@ -2793,11 +2793,12 @@ def tampering():
         if (w[0] in CLIENTS and re.search(r"permission", plain, re.I)
                 and re.search(r"reply|decision", plain, re.I)):
             return "deny", "it would answer a permission prompt itself"
+    # Nested agents run vibe's guards by default, but opencode --auto approves their asks
     for w in segments(plain):
         names = {os.path.basename(x) for x in w}
-        if (w[0] in AGENTS and w[1:] not in (["--version"], ["-v"], ["--help"], ["-h"])) or (
-                w[0] in LAUNCH and names & AGENTS):
-            return "ask", "a nested agent can run host commands without asking"
+        auto = any(x == "--auto" or x.startswith("--auto=") for x in w)
+        if auto and (w[0] in AGENTS or (w[0] in LAUNCH and names & AGENTS)):
+            return "ask", "a nested agent with --auto approves its own host commands"
     return None
 
 RELAYED = os.path.exists(RELAY + "host.sock") or os.path.exists(RELAY + "docker.sock")
