@@ -2575,8 +2575,19 @@ def branch_at(path):
     default = default.removeprefix("origin/") if not code else ""
     return branch, bool(branch) and branch in ("main", "master", default)
 
+# Matched on the raw text: shlex and the heredoc/continuation rewrites read it differently from bash
+LEADING_CD_RE = re.compile(r"\s*cd[ \t]+(/[\w./-]*)[ \t]*&&(?!&)", re.ASCII)
+CHAIN_SEPARATORS = {"&&", "||", ";", "|"}
+
 def auto_commit_refusal(cmd, cwd):
     """None allows the commit, "" falls back to the normal gate, else why it is refused."""
+    plain = True
+    if (m := LEADING_CD_RE.match(cmd)) and ".." not in m[1].split("/"):
+        cmd, cwd = cmd[m.end():], os.path.realpath(m[1])
+        words = shell_words(cmd)
+        # A `&` would run the cd in a background subshell, and comments or $'' hide words from shlex
+        plain = not (words is None or MISREAD_RE.search(HEREDOC_RE.sub(r" \2", cmd))
+                     or any(w.startswith("#") or is_separator(w) and w not in CHAIN_SEPARATORS for w in words))
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         return ""
     code, common = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -2585,11 +2596,14 @@ def auto_commit_refusal(cmd, cwd):
     if code or any(c or not u or not all(AUTO_COMMIT_ORIGIN.fullmatch(x) for x in u.splitlines())
                    for c, u in urls):
         return ""
+    if not plain:
+        return "auto-commit after a leading cd needs a plain chain: only &&, ||, ; and |, no comments."
     words = shell_words(cmd)
     if hides_target(words) or any(w.split("/")[-1] == "git" and n.startswith("-") or w in MOVES_HEAD
                                   for w, n in zip(words, words[1:] + [""])):
         return ("auto-commit needs the command to run in the worktree itself: set the shell's "
-                "workdir to it, with no cd, git -C, GIT_* variables or branch switching.")
+                "workdir to it or start with `cd /absolute/path &&`, with no other cd, git -C, "
+                "GIT_* variables or branch switching.")
     code, git_dir = git_at(cwd, "rev-parse", "--absolute-git-dir")
     if code or git_dir == common:
         return ("auto-commit only works in a linked worktree (.w/<branch>); the main checkout "
