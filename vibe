@@ -3730,7 +3730,7 @@ WINDOW, FORGE_TURNS_PER_HOUR = 600, 30
 TEMPLATE = (
     "{approver} approved {repo}#{n} at {short} ({whose}): merge it now. Say in one line which PR you are "
     "merging, then, without waiting: fj api POST /repos/{repo}/pulls/{n}/merge "
-    "'{{\"Do\":\"squash\",\"head_commit_id\":\"{sha}\"}}' (refused if the head moved). "
+    "'{{\"Do\":\"squash\",\"head_commit_id\":\"{sha}\",\"delete_branch_after_merge\":true}}' (refused if the head moved). "
     "Follow any rollout to healthy and report; say so if anything fails."
 )
 # The session marked the PR with fj pr create -m: the user merges it, e.g. so CI runs as them
