@@ -4493,7 +4493,7 @@ start_server() {
   local port=4096 suffix="${PROFILE:+-$PROFILE}" scheme=http
   local password_file="$VIBE_HOME/serve-password$suffix" tls="$VIBE_HOME/serve-tls$suffix"
   local relay="${RUNTIME_DIRECTORY:-${XDG_RUNTIME_DIR:-/tmp}/.vibe-$SERVE_NAME}"
-  local sock config docker_md host_md tls_conf="" basic="" i
+  local sock config docker_md host_md tls_conf="" signin="" i
   sock="$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   sock="${sock#unix://}"
   if ((IS_MACOS)) || [[ ! -S "$sock" ]]; then
@@ -4507,20 +4507,20 @@ start_server() {
   local vols=(-v "$SERVE_WORKSPACE:$SERVE_WORKSPACE" -v "$AGENT_HOME:$AGENT_MOUNT" "${SKILLS_VOL[@]}"
     -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
     -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox" -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
-    -v "$VIBE_HOME/skills:/home/dev/.vibe/skills"
+    -v "$VIBE_HOME/skills:/home/dev/.vibe/skills" -v "$VIBE_HOME/state$suffix:/home/dev/.local/state"
     # What gates the agent stays read-only to it; rules are added with --allow on the host
     -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
     -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
   mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools" "$VIBE_HOME/skills"
-  mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets"
+  mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets" "$VIBE_HOME/state$suffix"
   if [[ ! -s "$password_file" ]]; then
     (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
   fi
   # Passed by name, so the process list never shows it
   OPENCODE_PASSWORD="$(<"$password_file")"
   export OPENCODE_PASSWORD
-  # A client certificate signed by serve-tls/ca.crt stands in for the password,
-  # which nginx then sends to opencode itself
+  # Only a client certificate signed by serve-tls/ca.crt reaches nginx. The web UI sends its own
+  # password: a bare / hands it over in the URL fragment once the proxy set X-Vibe-Signin: 1 after its login
   if [[ -f "$tls/ca.crt" && -f "$tls/server.crt" && -f "$tls/server.key" ]]; then
     scheme=https
     vols+=(-v "$tls:/etc/vibe-serve-tls:ro")
@@ -4528,7 +4528,10 @@ start_server() {
     ssl_certificate_key /etc/vibe-serve-tls/server.key;
     ssl_client_certificate /etc/vibe-serve-tls/ca.crt;
     ssl_verify_client on;"
-    basic="proxy_set_header Authorization \"Basic $(printf 'opencode:%s' "$OPENCODE_PASSWORD" | base64 -w0)\";"
+    signin="if (\$signin) {
+        add_header Cache-Control no-store always;
+        return 302 \"/?s#token=$OPENCODE_PASSWORD\";
+      }"
   fi
   local hooks="$VIBE_HOME/serve-hooks$suffix" hooks_conf="" hooks_sh="" hooks_pub=() forge_md=""
   if [[ -f "$hooks/forgejo.json" ]]; then
@@ -4620,8 +4623,7 @@ $GRAPHIFY_NOTE
 These server instructions are regenerated on every restart: never edit $AGENT_MOUNT/vibe-serve.md. Put standing instructions for this server in $AGENT_MOUNT/vibe-serve.local.md, which is kept and loaded alongside it.
 EOF
   # nginx in front of opencode: opencode's web UI is embedded in its binary.
-  # Cross-site requests could drive the agent with the browser's cookies, so
-  # only top-level page loads may come from another site.
+  # Only top-level page loads may come from another site, so no other site can drive the agent.
   (umask 077; cat > "$HOOKS_DIR/nginx.conf") <<EOF
 daemon off;
 pid /tmp/vibe-nginx.pid;
@@ -4645,13 +4647,19 @@ http {
     "~^(same-site|cross-site):navigate:document:GET::" 0;
     "~^(same-site|cross-site):" 1;
   }
+  map "\$request_uri:\$http_x_vibe_signin" \$signin {
+    default 0;
+    "/:1" 1;
+  }
   server {
     listen $port${tls_conf:+ ssl};
     $tls_conf
+    absolute_redirect off;
     location / {
       if (\$foreign) {
         return 403;
       }
+      $signin
       # No framing: a page on another site could overlay the approval prompts
       add_header Content-Security-Policy "frame-ancestors 'self'" always;
       proxy_pass http://127.0.0.1:$((port + 1));
@@ -4659,7 +4667,6 @@ http {
       proxy_set_header Host \$http_host;
       proxy_set_header Upgrade \$http_upgrade;
       proxy_set_header Connection \$connection_upgrade;
-      $basic
       # sub_filter only rewrites uncompressed bodies
       proxy_set_header Accept-Encoding "";
       proxy_buffering off;
