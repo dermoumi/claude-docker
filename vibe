@@ -3949,14 +3949,15 @@ def handle(repo, n):
     log(f"{repo}#{n}: prompted {sid}")
 
 
-def live_session(sid):
+def live_session(sid, top=False):
+    """sid if it exists and is not archived; with top, also not a subagent's session (they can't act on mail)."""
     if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
         return None
     try:
         s = oc("GET", f"/session/{sid}")["data"]
     except urllib.error.HTTPError:
         return None
-    return None if (s.get("time") or {}).get("archived") else sid
+    return None if (s.get("time") or {}).get("archived") or top and s.get("parentID") else sid
 
 
 def read_json(path):
@@ -4262,7 +4263,7 @@ def session_list(skip):
     for s in sorted((s for s in found if isinstance(s, dict)), reverse=True,
                     key=lambda s: ((s.get("time") or {}).get("updated") or 0)):
         sid, t = s.get("id"), s.get("time") or {}
-        if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or sid == skip or t.get("archived"):
+        if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or sid == skip or t.get("archived") or s.get("parentID"):
             continue
         d = os.path.relpath(os.path.realpath(str((s.get("location") or {}).get("directory") or s.get("directory") or "")),
                             WORKSPACE)
@@ -4629,8 +4630,8 @@ class Handler(BaseHTTPRequestHandler):
             if not (d == WORKSPACE or d.startswith(WORKSPACE + os.sep)) or not os.path.isdir(d):
                 return self.reply(400, "directory outside the workspace")
             sid, directory = None, d
-        elif not isinstance(sid, str) or not live_session(sid):
-            return self.reply(404, "no such live session")
+        elif not isinstance(sid, str) or not live_session(sid, top=True):
+            return self.reply(404, "no such live session, or a subagent's")
         # Here, not in the worker, so proto-mail never says "forwarded" for a forward that is then refused
         if user_mail[key]["forwards"] >= 2:
             return self.reply(409, "forwarded twice already")
