@@ -4522,11 +4522,13 @@ start_server() {
     -v "$OC_DATA:$OC_DATA_MOUNT" -v "$VIBE_HOME/tools:/home/dev/.vibe/tools" "${CLAUDE_PROFILE_VOLS[@]}"
     -v "$VIBE_HOME/dropbox:/home/dev/.vibe/dropbox" -v "$VIBE_HOME/secrets:/home/dev/.vibe/secrets"
     -v "$VIBE_HOME/skills:/home/dev/.vibe/skills" -v "$VIBE_HOME/state$suffix:/home/dev/.local/state"
+    # npx caches MCP servers here; reinstalling on every rebuild risked a half-written cache
+    -v "$VIBE_HOME/npm$suffix:/home/dev/.npm"
     # What gates the agent stays read-only to it; rules are added with --allow on the host
     -v "$VIBE_HOME/allow:/home/dev/.vibe-allow:ro" -v "$HOOKS_DIR:$AGENT_MOUNT/vibe-hooks:ro"
     -v "$AGENT_HOME/plugins:$AGENT_MOUNT/plugins:ro")
   mkdir -p "$OC_DATA" "$VIBE_HOME/allow" "$VIBE_HOME/tools" "$VIBE_HOME/skills"
-  mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets" "$VIBE_HOME/state$suffix"
+  mkdir -m 700 -p "$VIBE_HOME/dropbox" "$VIBE_HOME/secrets" "$VIBE_HOME/state$suffix" "$VIBE_HOME/npm$suffix"
   if [[ ! -s "$password_file" ]]; then
     (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$password_file")
   fi
