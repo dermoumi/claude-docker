@@ -1057,6 +1057,8 @@ if ((ISOLATED)); then
     mkdir -p "$OC_DATA"
     OC_EXTRA=("${CLAUDE_PROFILE_VOLS[@]}")
     [[ -d "$CLAUDE_HOME" ]] && OC_EXTRA+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
+    [[ -d "$CLAUDE_HOME/vibe-hooks" && -d "$AGENT_HOME/vibe-hooks" ]] &&
+      OC_EXTRA+=(-v "$AGENT_HOME/vibe-hooks:$CLAUDE_MOUNT/vibe-hooks:ro")
     [[ -f "$CLAUDE_JSON" ]] && OC_EXTRA+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
     [[ -f "$AGENT_HOME/vibe-hooks/claude" ]] && OC_EXTRA+=(-e "OPENCODE_CLAUDE_PATH=$OC_CLAUDE_WRAPPER")
     exec docker run --rm -e VIBE_QUERY=1 "${EXTRA_ENVS[@]}" "${SKILLS_VOL[@]}" \
@@ -3471,8 +3473,11 @@ if new != data:
         f.write("\n")
     os.replace(path + ".tmp", path)
 PY
-else
-VIBE_DIR="$VIBE_DIR" AGENT_HOME="$AGENT_HOME" python3 - <<'PY'
+fi
+
+# Points a Claude home's settings.json at vibe-hooks; VIBE_DIR also cleans the project's old copy
+merge_claude_settings() {
+VIBE_DIR="$2" AGENT_HOME="$1" python3 - <<'PY'
 import json, os, sys
 path = os.path.join(os.environ["AGENT_HOME"], "settings.json")
 data = {}
@@ -3487,6 +3492,7 @@ if os.path.exists(path):
         data = {}
 if not isinstance(data, dict):
     data = {}
+before = json.dumps(data)
 hooks = data.get("hooks")
 if not isinstance(hooks, dict):
     hooks = {}
@@ -3521,15 +3527,16 @@ data["hooks"] = hooks
 # Atomic: this is the real global settings file, and concurrent vibe launches
 # share it, so a truncated write would lose theme/attribution/permissions.
 tmp = path + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
+if json.dumps(data) != before or not os.path.exists(path):
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
 
 # Older versions put these in the project; strip ours and drop the file if
 # nothing of the user's remains.
 old = os.path.join(os.environ["VIBE_DIR"], "settings.local.json")
-if os.path.exists(old):
+if os.environ["VIBE_DIR"] and os.path.exists(old):
     try:
         with open(old) as f:
             d = json.load(f) or {}
@@ -3553,6 +3560,20 @@ if os.path.exists(old):
         else:
             os.remove(old)
 PY
+}
+if ((IS_OC)); then
+  # Nested claude in ocd reads the host's Claude homes, which the mount below gives fresh hooks
+  # A copy too, for host claude and ocd -q, which see the host directory itself
+  if [[ -d "$CLAUDE_HOME" ]]; then
+    mkdir -p "$CLAUDE_HOME/vibe-hooks"
+    cp "$HOOKS_DIR"/{gate,host_allow,commit_guard,prompt_gate,comment_guard}.py "$CLAUDE_HOME/vibe-hooks/"
+  fi
+  for dir in "$CLAUDE_HOME" "${VIBE_HOME}"/profiles/*/claude; do
+    [[ -d "$dir" && ( "$dir" == "$CLAUDE_HOME" || -f "$dir/.credentials.json" ) ]] || continue
+    merge_claude_settings "$dir" ""
+  done
+elif ! ((IS_PI)); then
+  merge_claude_settings "$AGENT_HOME" "$VIBE_DIR"
 fi
 
 MEMORY_NOTE="Memory is shared across concurrent sessions: agents in other worktrees or parallel sessions may write memory files and MEMORY.md at the same time as you. After saving or editing a memory, re-read the file to verify your change landed intact — re-apply it if a concurrent write clobbered it — before moving on to the next step."
@@ -4849,7 +4870,9 @@ wait -n "\$oc" "\$ng"
 stop
 EOF
   write_webhooks
-  if [[ -d "$CLAUDE_HOME" ]]; then vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT"); fi
+  if [[ -d "$CLAUDE_HOME" ]]; then
+    vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT" -v "$HOOKS_DIR:$CLAUDE_MOUNT/vibe-hooks:ro")
+  fi
   if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
   if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
   if [[ -d "$HOME/.ssh" ]]; then
@@ -5289,7 +5312,7 @@ elif ((IS_OC)); then
     -v "${OC_DATA}:${OC_DATA_MOUNT}"
     "${CLAUDE_PROFILE_VOLS[@]}"
   )
-  [[ -d "$CLAUDE_HOME" ]] && VOLUMES+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}")
+  [[ -d "$CLAUDE_HOME" ]] && VOLUMES+=(-v "${CLAUDE_HOME}:${CLAUDE_MOUNT}" -v "$HOOKS_DIR:$CLAUDE_MOUNT/vibe-hooks:ro")
   [[ -f "$CLAUDE_JSON" ]] && VOLUMES+=(-v "${CLAUDE_JSON}:/tmp/host_claude_json")
 else
   VOLUMES+=(
