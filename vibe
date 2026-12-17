@@ -2788,11 +2788,25 @@ def tampering():
             return "deny", "the allowlist and vibe's guards change only through host-allow and vibe itself"
         if any(w[0] not in READ_OK for w in segments(plain)):
             return "ask", "this may change the allowlist or vibe's guards"
-    # Matched over the whole text, so test hooks with payload files, not echoed JSON
-    for w in segments(plain):
-        if (w[0] in CLIENTS and re.search(r"permission", plain, re.I)
-                and re.search(r"reply|decision", plain, re.I)):
-            return "deny", "it would answer a permission prompt itself"
+    import urllib.parse
+    text = urllib.parse.unquote(plain)
+    words = list(segments(text))
+    # A client run directly or through a wrapper: timeout curl ..., env opencode ...
+    client = any(w[0] in CLIENTS or (w[0] in WRAP and {os.path.basename(x) for x in w} & CLIENTS)
+                 for w in words)
+    # OpenCode's own endpoints for answering prompts and saving approvals: refused unless the
+    # command only reads text, whatever runs them (bun, /dev/tcp, a renamed curl)
+    if re.search(r"/(permission|form)/[^/\s]+/reply|/permission/saved|"
+                 r"(permission|form)\.reply|permission\.saved\.", text, re.I) and \
+            not all(w[0] in READ_OK | SOCK_OK for w in words):
+        return "deny", "it would answer a permission prompt itself"
+    # Prompting a session through the API could post host-allow or commit as if from the user
+    if re.search(r"/session/[^/\s]+/(prompt|message)\b|session\.prompt", text, re.I) and \
+            not all(w[0] in READ_OK | SOCK_OK for w in words):
+        return "ask", "this may send a session a message as if it came from the user"
+    # Matched over the whole text: a test agent or a prompt that only mentions them asks instead
+    if client and re.search(r"permission", text, re.I) and re.search(r"reply|decision", text, re.I):
+        return "ask", "this mentions permission replies next to a network client or agent"
     # Nested agents run vibe's guards by default, but opencode --auto approves their asks
     for w in segments(plain):
         names = {os.path.basename(x) for x in w}
