@@ -831,17 +831,32 @@ while True:
 # Output and exit status share one stream: the handler ends it with NUL + status
 HOST_EXEC='#!/usr/bin/env python3
 import json, os, socket, sys, threading
-SOCK = "/tmp/agent-relay/host.sock"
+RELAY = "/tmp/agent-relay/"
+if len(sys.argv) == 2 and sys.argv[1] == "--protocol":
+    print(2)
+    sys.exit(0)
 if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
     print("usage: host-exec PROGRAM [ARG...]\nRuns PROGRAM on the host with these exact arguments.")
     sys.exit(0)
 if len(sys.argv) < 2:
     sys.exit("usage: host-exec PROGRAM [ARG...]")
-if not os.path.exists(SOCK):
+req = {"cwd": os.getcwd(), "argv": sys.argv[1:]}
+# macOS cannot share unix sockets with the VM, so the host listens on TCP behind a token
+if os.path.exists(RELAY + "host.port"):
+    try:
+        with open(RELAY + "host.port") as f:
+            port = int(f.read())
+        with open(RELAY + "host.token") as f:
+            req["token"] = f.read().strip()
+        s = socket.create_connection(("host.docker.internal", port))
+    except (OSError, ValueError):
+        sys.exit("host-exec: relay unreachable; the user must restart vibe with -H")
+elif os.path.exists(RELAY + "host.sock"):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(RELAY + "host.sock")
+else:
     sys.exit("host-exec: disabled; the user must restart vibe with -H")
-s = socket.socket(socket.AF_UNIX)
-s.connect(SOCK)
-s.sendall(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}).encode() + b"\n")
+s.sendall(json.dumps(req).encode() + b"\n")
 def pump():
     try:
         while data := os.read(0, 65536):
@@ -1847,7 +1862,7 @@ def load():
         rules = []
     return rules + SESSION
 
-HOSTISH = ("host-exec", "host.sock", "agent-relay")
+HOSTISH = ("host-exec", "host.sock", "host.port", "host.token", "agent-relay")
 # Commands that may name the host-exec script without running it
 READERS = {"cat", "head", "tail", "less", "ls", "stat", "file", "wc", "grep",
            "readlink", "realpath", "md5sum", "sha256sum", "diff"}
@@ -2725,13 +2740,21 @@ def runs(cmd, progs, sock, env=None):
         names = {os.path.basename(w) for w in words}
         if head in progs or (head in WRAP and names & progs):
             return True
-        if (sock in seg or "agent-relay" in seg) and head not in SOCK_OK:
+        if (re.search(sock, seg) or "agent-relay" in seg) and head not in SOCK_OK:
             return True
     return False
 
 # Each relay socket is the access itself: a session without -d or -H removes
 # it, and the shared container regains it whenever any session passes the flag.
 RELAY = "/tmp/agent-relay/"
+# macOS relays host-exec over TCP: host.port and host.token stand in for host.sock
+HOSTFILE = r"(?<![\w.])host\.(sock|port|token)\b"
+HOSTED = os.path.exists(RELAY + "host.sock") or os.path.exists(RELAY + "host.port")
+try:
+    with open(RELAY + "host.port") as f:
+        PORT = str(int(f.read()))
+except (OSError, ValueError):
+    PORT = None
 reason, decision = None, "ask"
 # Also look past quotes and escapes, which can split the name: host-ex""ec
 plain = re.sub(r"[\\'\"]", "", cmd.replace("\\\n", ""))
@@ -2755,14 +2778,19 @@ def handed():
 def obfuscated():
     # Ways to reach the host that no plain command needs: refused, not asked.
     # Computed names and eval count only when host-exec is named but never run.
-    direct = runs(cmd, {"host-exec"}, "host.sock")
-    if runs(plain, {"host-exec"}, "host.sock") and not direct:
+    direct = runs(cmd, {"host-exec"}, HOSTFILE)
+    if runs(plain, {"host-exec"}, HOSTFILE) and not direct:
         return "quotes or escapes split the host-exec name"
     hidden = "host-exec" in plain and not re.search(r"(?:^|[;&|\n]\s*)host-exec(?:\s|$)", cmd)
     segs = re.split(r"[;&|(){}\n]", cmd)
     heads = {os.path.basename(w[0].strip("'\"")) for w in (g.split() for g in segs) if w}
-    if ("host.sock" in cmd or "agent-relay" in cmd) and heads & CONNECT:
+    if (re.search(HOSTFILE, cmd) or "agent-relay" in cmd) and heads & CONNECT:
         return "it reaches for the host relay directly"
+    # With the token, a raw connection to the macOS listener needs no relay path
+    if re.search(r"(?<![\w.])host\.token\b", plain):
+        return "only host-exec itself reads the relay token"
+    if PORT and re.search(rf"(?<!\d){PORT}(?!\d)", plain) and heads & CONNECT:
+        return "it reaches for the host relay port directly"
     for seg in segs:
         words = [w.strip("'\"") for w in seg.split()]
         words = [w for w in words if w]
@@ -2835,7 +2863,7 @@ def tampering():
             return "ask", "a nested agent with --auto approves its own host commands"
     return None
 
-RELAYED = os.path.exists(RELAY + "host.sock") or os.path.exists(RELAY + "docker.sock")
+RELAYED = HOSTED or os.path.exists(RELAY + "docker.sock")
 tool = data.get("tool_input") or {}
 # A patch names its files in header lines; its hunks may mention anything
 patch = str(tool.get("patch") or "")
@@ -2847,14 +2875,13 @@ if RELAYED and GUARDED.search(path):
 elif RELAYED and (t := tampering()):
     decision = t[0]
     reason = f"vibe: refused, {t[1]}." if t[0] == "deny" else f"vibe: {t[1]}. Approve each call."
-elif os.path.exists(RELAY + "host.sock") and (why := obfuscated()):
+elif HOSTED and (why := obfuscated()):
     decision = "deny"
     reason = (f"vibe: refused, {why}. Host access goes through a plain "
               "host-exec PROGRAM ARGS call, written out in the command.")
-elif os.path.exists(RELAY + "host.sock") and handed():
+elif HOSTED and handed():
     reason = "vibe: host-exec is named next to a command that could run it. Approve each call."
-elif os.path.exists(RELAY + "host.sock") and (runs(cmd, {"host-exec"}, "host.sock") or
-                                              runs(plain, {"host-exec"}, "host.sock")):
+elif HOSTED and (runs(cmd, {"host-exec"}, HOSTFILE) or runs(plain, {"host-exec"}, HOSTFILE)):
     import host_allow as ha, shlex
     for r in data.get("session_rules") if SESSIONED else []:
         try:
@@ -3596,18 +3623,27 @@ GRAPHIFY_NOTE="If graphify-out/graph.json exists, keep the knowledge graph curre
 
 # Runs per host-exec call with the socket as stdio.
 read -r -d '' HOST_HANDLER <<'PY' || true
-import json, os, subprocess, sys
+import hmac, json, os, signal, subprocess, sys
 out = sys.stdout.buffer
 def finish(msg, code):
     out.write(msg.encode() + b"\0" + str(code).encode())
     out.flush()
     sys.exit(0)
+# Set (even empty) only for the macOS TCP listener, which anything local can reach
+token = os.environ.pop("VIBE_HOST_TOKEN", None)
+signal.alarm(10)
 # Read byte by byte so the stdin bytes that follow stay for the command
-line = b""
+line = bytearray()
 while (c := os.read(0, 1)) and c != b"\n":
     line += c
+    if len(line) > 4 << 20:
+        finish("host-exec: request too large\n", 2)
+signal.alarm(0)
 try:
     req = json.loads(line)
+    if token is not None and not (len(token) >= 32 and isinstance(req.get("token"), str) and
+                                  hmac.compare_digest(req["token"].encode(), token.encode())):
+        finish("host-exec: unauthorized; restart vibe with -H\n", 2)
     argv, cwd = req["argv"], os.path.realpath(str(req.get("cwd") or ""))
     assert argv and all(isinstance(a, str) for a in argv)
 except Exception:
@@ -5005,8 +5041,8 @@ if ((DOCKER_ON)); then
 fi
 
 if ((HOST_ON)); then
-  if ((IS_MACOS)) || ! command -v socat &>/dev/null; then
-    echo "Error: -H needs Linux and socat" >&2
+  if ! command -v socat &>/dev/null || { ((IS_MACOS)) && ! command -v lsof &>/dev/null; }; then
+    echo "Error: -H needs socat (and lsof on macOS)" >&2
     exit 1
   fi
 fi
@@ -5096,6 +5132,15 @@ CLIP_FWD_SOCK="/tmp/vibe-clip.sock"
 # Session-scoped pid file: overlapping sessions of the same project must not
 # kill each other's relays/forwards on exit.
 SOCAT_PIDFILE="/tmp/.vibe-socat-pids-${PROJECT_NAME}-$$"
+HOST_PORT=""
+# This session's macOS host-exec listener goes, and its files too unless a newer session replaced them
+stop_host_relay() {
+  [[ -n "$HOST_PORT" ]] || return 0
+  kill "$host_pid" 2>/dev/null || true
+  if [[ "$(cat "$AGENT_RELAY_DIR/host.port" 2>/dev/null)" == "$HOST_PORT" ]]; then
+    rm -f "$AGENT_RELAY_DIR/host.port" "$AGENT_RELAY_DIR/host.token" "$HOST_PIDFILE"
+  fi
+}
 if command -v socat &>/dev/null; then
   have_ssh_sock() { [[ -n "${SSH_AUTH_SOCK:-}" && -S "$SSH_AUTH_SOCK" ]]; }
   have_gpg_sock() { [[ -n "${GNUPG_SOCK:-}" && -S "$GNUPG_SOCK" ]]; }
@@ -5112,6 +5157,48 @@ if command -v socat &>/dev/null; then
       socat "TCP-LISTEN:${GPG_RELAY_PORT},bind=127.0.0.1,reuseaddr,fork" \
         "UNIX-CONNECT:${GNUPG_SOCK}" 2>/dev/null &
       echo "$! gpg-relay" >> "$SOCAT_PIDFILE"
+    fi
+    # Docker Desktop cannot pass unix sockets into its VM, so host-exec listens on
+    # loopback behind a per-session token, shared through a read-only mount.
+    AGENT_RELAY_DIR="$VIBE_HOME/relay-${PROJECT_NAME}"
+    HOST_PIDFILE="${AGENT_RELAY_DIR}.pid"
+    mkdir -m 700 -p "$AGENT_RELAY_DIR"
+    # One listener per project: a new session replaces it, one without -H cuts it off
+    if [[ -f "$HOST_PIDFILE" ]] && ps -p "$(<"$HOST_PIDFILE")" -o command= 2>/dev/null | grep -q host-exec.py; then
+      kill "$(<"$HOST_PIDFILE")" 2>/dev/null || true
+    fi
+    rm -f "$AGENT_RELAY_DIR/host.port" "$AGENT_RELAY_DIR/host.token" "$HOST_PIDFILE"
+    if ((HOST_ON)); then
+      HOST_HANDLER_FILE="$VIBE_HOME/host-exec.py"
+      (umask 077; printf '%s\n' "$HOST_HANDLER" > "$HOST_HANDLER_FILE")
+      HOST_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+      if ((${#HOST_TOKEN} < 32)); then
+        echo "Error: -H could not generate a host-exec token" >&2
+        exit 1
+      fi
+      HOST_PORT=$(free_port)
+      VIBE_HOST_TOKEN="$HOST_TOKEN" VIBE_HOST_ROOT="$TARGET_DIR" VIBE_HOST_WORKDIR="${WORKTREE:-$TARGET_DIR}" \
+        socat -t 86400 "TCP-LISTEN:${HOST_PORT},bind=127.0.0.1,fork,max-children=32" \
+        "EXEC:python3 -I ${HOST_HANDLER_FILE}" 2>/dev/null &
+      host_pid=$!
+      echo "$host_pid host-exec" >> "$SOCAT_PIDFILE"
+      # free_port only probed the port: if another process took it, the token would go there
+      for _ in {1..30}; do
+        sleep 0.1
+        lsof -nP -a -p "$host_pid" -iTCP:"$HOST_PORT" -sTCP:LISTEN &>/dev/null && break
+        kill -0 "$host_pid" 2>/dev/null || break
+      done
+      if ! lsof -nP -a -p "$host_pid" -iTCP:"$HOST_PORT" -sTCP:LISTEN &>/dev/null; then
+        kill "$host_pid" 2>/dev/null || true
+        echo "Error: the host-exec listener did not start on port $HOST_PORT" >&2
+        exit 1
+      fi
+      (umask 077
+        printf '%s\n' "$HOST_TOKEN" > "$AGENT_RELAY_DIR/host.token"
+        printf '%s\n' "$HOST_PORT" > "$AGENT_RELAY_DIR/host.port"
+        printf '%s\n' "$host_pid" > "$HOST_PIDFILE")
+      # Until cleanup's trap takes over, an early exit must not leave a live listener and token
+      trap stop_host_relay EXIT
     fi
   else
     # Set up even with nothing to relay yet: mounts are fixed at container
@@ -5376,6 +5463,9 @@ if ! ((IS_MACOS)); then
   # Fallback for the forwarded clipboard socket when no relay runs: a direct
   # bind goes stale on reconnect. Auto-skipped for local (non-remote) sessions.
   [[ -n "$AGENT_RELAY_DIR" ]] || add_host_mount "$CLIP_FWD_SOCK" /tmp/clip.sock
+elif [[ -n "$AGENT_RELAY_DIR" ]]; then
+  # Read-only, so the agent can neither switch the gate off nor forge the files
+  VOLUMES+=(-v "$AGENT_RELAY_DIR:/tmp/agent-relay:ro")
 fi
 if [[ -n "$WORKTREE" ]]; then
   VOLUMES+=(-v "$TARGET_DIR/.git:$TARGET_DIR/.git")
@@ -5496,6 +5586,11 @@ if ((DOCKER_ON)) && ! docker exec "$CONTAINER_NAME" sh -c 'command -v docker' &>
 fi
 if ((HOST_ON)) && ! docker exec "$CONTAINER_NAME" sh -c 'command -v host-exec' &>/dev/null; then
   echo "Error: the $IMAGE_NAME image predates -H; rebuild it with -b" >&2
+  exit 1
+fi
+# The TCP client the macOS relay needs came with protocol 2
+if ((HOST_ON && IS_MACOS)) && [[ "$(docker exec "$CONTAINER_NAME" host-exec --protocol 2>/dev/null)" != 2 ]]; then
+  echo "Error: the $IMAGE_NAME image predates -H on macOS; rebuild it with -b" >&2
   exit 1
 fi
 
@@ -5738,6 +5833,7 @@ cleanup() {
     done < "$SOCAT_PIDFILE"
     rm -f "$SOCAT_PIDFILE"
   fi
+  stop_host_relay
   # The relay dir and FIFOs are mount sources, so they stay as long as the
   # container does: docker recreates a deleted one as root, undeletable.
   if ((TORN_DOWN)); then
