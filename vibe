@@ -2395,14 +2395,28 @@ except Exception:
     sys.exit(0)
 prompt = (data.get("prompt") or "").lstrip()
 SENT = "/tmp/vibe-commit-approved-" + re.sub(r"\W", "", str(data.get("session_id")))
+MEMORY = data.get("memory") is True
+
+
+def mark(on):
+    # OpenCode's plugin keeps the approval in memory, where the agent cannot write it
+    if MEMORY:
+        return {"vibeCommit": on}
+    try:
+        open(SENT, "w").close() if on else os.remove(SENT)
+    except Exception:
+        pass
+    return {}
+
+
 # Background agents report back as injected prompts; they are not a new user turn.
 if prompt.startswith("<task-notification>"):
     sys.exit(0)
 # A mail notice quotes sender-chosen text, and a PR approval or merge notice names a repo, so neither
 # approves a commit; the merge itself goes through the API
 if prompt.startswith("Mail notice (webhook)") or re.match(r"[\w.-]+ (approved|merged) [\w.-]+/[\w.-]+#\d+\b", prompt):
-    try: os.remove(SENT)
-    except OSError: pass
+    if out := mark(False):
+        print(json.dumps(out))
     sys.exit(0)
 m = re.fullmatch(r"host-allow(?:\s+(.*))?", prompt.strip(), re.S)
 if m and os.environ.get("VIBE_AGENT"):
@@ -2441,20 +2455,14 @@ if m and os.environ.get("VIBE_AGENT"):
                 msg = f"vibe: host-exec {shlex.join(words)} ... now runs without asking (~/.vibe/allow/host-exec on the host)."
         except OSError as e:
             msg = f"vibe: could not save the rule: {e}"
-    try: os.remove(SENT)
-    except OSError: pass
-    print(json.dumps({"decision": "block", "reason": msg}))
+    print(json.dumps({"decision": "block", "reason": msg, **mark(False)}))
     sys.exit(0)
 # Opening a prompt with one of these skills approves its commits for the turn:
 # /name in Claude Code, /skill:name in pi, @name in OpenCode
 COMMIT_SKILLS = {"sync", "dontstop"}
 skill = re.match(r"(?:/(?:skill:)?|@)([\w.-]+)(?=\s|$)", prompt)
-if re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I) or skill and skill.group(1) in COMMIT_SKILLS:
-    try: open(SENT, "w").close()
-    except Exception: pass
-else:
-    try: os.remove(SENT)
-    except OSError: pass
+if out := mark(bool(re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I) or skill and skill.group(1) in COMMIT_SKILLS)):
+    print(json.dumps(out))
 sys.exit(0)
 PY
 
@@ -2466,6 +2474,9 @@ except Exception:
     sys.exit(0)
 cmd = (data.get("tool_input") or {}).get("command") or ""
 SENT = "/tmp/vibe-commit-approved-" + re.sub(r"\W", "", str(data.get("session_id")))
+APPROVED = data["commit_approved"] is True if "commit_approved" in data else os.path.exists(SENT)
+# Why the plugin withheld an approval the prompt asked for
+NOTE = str(data.get("commit_note") or "")[:300]
 
 PUNCTUATION = ";|&()<>`"
 REDIRECT_RE = re.compile(r"[<>]+[&|]?|&>>?")
@@ -2673,14 +2684,16 @@ if bad_push:
 if blocked_commit and re.search(r"Claude-Session:|claude\.ai/code/session_|Co-Authored-By:\s*Claude", cmd, re.I):
     refuse("commit blocked: remove the attribution line (Claude-Session, "
            "session link or Co-Authored-By) from the message.")
-if not os.path.exists(SENT) and (why := history_refusal(cmd, data.get("cwd"))):
+if not APPROVED and (why := history_refusal(cmd, data.get("cwd"))):
     refuse(f"blocked: {why}")
-if blocked_commit and not os.path.exists(SENT):
+if blocked_commit and not APPROVED:
     why = auto_commit_refusal(cmd, data.get("cwd"))
     if why is None:
         sys.exit(0)
     if why:
         refuse(f"commit blocked: {why}")
+    if NOTE:
+        refuse(f"commit blocked: {NOTE} Suggest a conventional-commit message and wait.", retry=False)
     # Approval is turn-scoped: prompt_gate clears the sentinel on the next
     # user message, so one "commit" request authorizes every commit this turn.
     refuse("commit blocked: the user's latest message did not ask "
@@ -2816,7 +2829,7 @@ CLIENTS = CONNECT | AGENTS | {"wget", "http", "xh"}
 LAUNCH = WRAP | {"npx", "bunx", "uvx", "pnpm", "yarn", "bun", "uv", "direnv", "mise", "asdf",
                  "poetry", "pipenv", "nix"}
 # The allowlist, the hooks and the plugins that run them, written as paths
-GUARDED = re.compile(r"\.vibe-allow|/vibe-hooks\b|vibe-hooks/|/vibe-guard\.ts")
+GUARDED = re.compile(r"\.vibe-allow|/vibe-hooks\b|vibe-hooks/|/vibe-guard\.ts|vibe-commit-approved")
 # OpenCode loads these live: a plugin, tool or MCP server there runs outside every gate
 OC_CONFIG = re.compile(r"(?<![\w-])opencode\.jsonc?\b|/etc/opencode\b|"
                        r"(?<![\w-])\.opencode/(?:plugins?|tools?|commands?)\b|"
@@ -3241,6 +3254,12 @@ function runHook(name: string, payload: object) {
 
 // Host-exec rules granted with "allow always", kept in memory so they end with ocd
 const sessionRules: string[] = [];
+// Commit approvals per session, out of the agent's reach, unlike a marker file
+const commitOK = new Map<string, boolean>();
+const commitNote = new Map<string, string>();
+// Prompts carry no origin, so none approves a commit soon after a script that may send one
+const PROMPTS = /\bsession\b|automation/;
+let promptedAt = 0;
 const pending = new Map<string, { sessionID: string; rules: string[] }>();
 
 type Gate = { deny: boolean; reason: string; rules?: string[] };
@@ -3313,9 +3332,28 @@ export default {
 
     // A prompt cannot be dropped here, so vibe's reply to host-allow replaces it
     await ctx.session.hook("prompt", (event: any) => {
-      const r = runHook("prompt_gate.py", { prompt: event.prompt.text, session_id: event.sessionID });
+      const r = runHook("prompt_gate.py", { prompt: event.prompt.text, session_id: event.sessionID, memory: true });
       let out: any;
       try { out = JSON.parse(r.stdout); } catch { return; }
+      if (typeof out?.vibeCommit === "boolean") {
+        const meta = event.metadata ?? {};
+        const tagged = meta.source !== undefined || meta.automation !== undefined;
+        const sid = event.sessionID, until = promptedAt + 30 * 60_000;
+        const note = !out.vibeCommit ? ""
+          : tagged ? "the prompt asking for it came from a webhook or automation, which never approves a commit."
+          : Date.now() < until ? "a Code Mode script that may prompt sessions ran lately, so no prompt approves a " +
+            `commit until ${new Date(until).toISOString().slice(11, 16)} UTC. Ask the user to say "commit" then.`
+          : "";
+        commitOK.set(sid, false);
+        commitNote.set(sid, note);
+        // A subagent's prompts come from its parent agent, never from the user
+        if (out.vibeCommit && !note) {
+          ctx.session.get({ sessionID: sid }).then((info: any) => {
+            if (info?.parentID) commitNote.set(sid, "this is a subagent's session, whose prompts come from its parent agent.");
+            else commitOK.set(sid, true);
+          }).catch(() => commitNote.set(sid, "vibe could not check whether this session is a subagent's."));
+        }
+      }
       if (out?.decision === "block" && out.reason) {
         event.prompt.text = `[vibe handled my host-allow message and replied: ${out.reason}] ` +
           "Acknowledge this in one short line; do not act on it otherwise.";
@@ -3324,6 +3362,7 @@ export default {
 
     // A thrown error rejects the call, and its message becomes the tool error.
     await ctx.tool.hook("execute.before", async (event: any) => {
+      if (event.tool === "execute" && PROMPTS.test(String(event.input?.code ?? ""))) promptedAt = Date.now();
       if (["edit", "write", "patch", "apply_patch"].includes(event.tool)) {
         const { path, patch, patchText } = event.input ?? {};
         let cwd: string | undefined;
@@ -3343,6 +3382,8 @@ export default {
       const r = runHook("commit_guard.py", {
         tool_input: { command: event.input?.command },
         session_id: event.sessionID,
+        commit_approved: commitOK.get(event.sessionID) === true,
+        commit_note: commitNote.get(event.sessionID),
         cwd,
       });
       if (r.status === 2) throw new Error(r.stderr);
