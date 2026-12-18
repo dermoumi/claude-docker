@@ -2817,6 +2817,13 @@ LAUNCH = WRAP | {"npx", "bunx", "uvx", "pnpm", "yarn", "bun", "uv", "direnv", "m
                  "poetry", "pipenv", "nix"}
 # The allowlist, the hooks and the plugins that run them, written as paths
 GUARDED = re.compile(r"\.vibe-allow|/vibe-hooks\b|vibe-hooks/|/vibe-guard\.ts")
+# OpenCode loads these live: a plugin, tool or MCP server there runs outside every gate
+OC_CONFIG = re.compile(r"(?<![\w-])opencode\.jsonc?\b|/etc/opencode\b|"
+                       r"(?<![\w-])\.opencode/(?:plugins?|tools?|commands?)\b|"
+                       r"\.config/opencode/(?:plugins?|tools?|commands?|(?:cli|tui|service)\.jsonc?)\b")
+# Run from inside, or cd'd into, one of their directories: relative names then say nothing
+OC_DIR = re.compile(r"/\.opencode(?:/|$)|/\.config/opencode(?:/|$)|^/etc/opencode(?:/|$)")
+OC_CD = re.compile(r"(?<![\w-])(?:cd|pushd)\s+['\"]?[^\s;&|'\"]*(?:\.opencode|\.config/opencode|/etc/opencode)\b")
 READ_OK = SOCK_OK | {"cat", "head", "tail", "less", "wc", "diff", "cmp", "md5sum", "sha256sum",
                      "cut", "nl", "jq"}
 
@@ -2836,6 +2843,9 @@ def tampering():
             return "deny", "the allowlist and vibe's guards change only through host-allow and vibe itself"
         if any(w[0] not in READ_OK for w in segments(plain)):
             return "ask", "this may change the allowlist or vibe's guards"
+    inside = data.get("cwd") and OC_DIR.search(os.path.realpath(str(data["cwd"])))
+    if (OC_CONFIG.search(plain) or OC_CD.search(plain) or inside) and any(w[0] not in READ_OK for w in segments(plain)):
+        return "ask", "this may change OpenCode's config or plugins, which load outside vibe's gates"
     import urllib.parse
     text = urllib.parse.unquote(plain)
     words = list(segments(text))
@@ -2869,9 +2879,16 @@ tool = data.get("tool_input") or {}
 patch = str(tool.get("patch") or "")
 heads = re.findall(r"^(?:\*\*\* (?:Update|Add|Delete) File:|\*\*\* Move to:|\+\+\+|---) (.*)$", patch, re.M)
 path = "" if cmd else "\n".join([str(tool.get("file_path") or tool.get("path") or "")] + heads)
+# Relative paths and symlinks are matched resolved too, against the session's directory
+base = str(data.get("cwd") or os.getcwd())
+path += "".join("\n" + os.path.realpath(os.path.join(base, p)) for p in path.split("\n") if p)
 if RELAYED and GUARDED.search(path):
     decision = "deny"
     reason = "vibe: refused, the allowlist and vibe's guards change only through host-allow and vibe itself."
+elif RELAYED and OC_CONFIG.search(path):
+    decision = "deny"
+    reason = ("vibe: refused, OpenCode's config and plugins load outside vibe's gates. Change them with a "
+              "shell command instead, which the user approves.")
 elif RELAYED and (t := tampering()):
     decision = t[0]
     reason = f"vibe: refused, {t[1]}." if t[0] == "deny" else f"vibe: {t[1]}. Approve each call."
@@ -3183,9 +3200,9 @@ const pending = new Map<string, { sessionID: string; rules: string[] }>();
 
 type Gate = { deny: boolean; reason: string; rules?: string[] };
 
-function gate(command: string): Gate | undefined {
+function gate(command: string, cwd?: string): Gate | undefined {
   try {
-    const out = JSON.parse(runHook("gate.py", { tool_input: { command }, session_rules: sessionRules }).stdout);
+    const out = JSON.parse(runHook("gate.py", { tool_input: { command }, session_rules: sessionRules, cwd }).stdout);
     const h = out.hookSpecificOutput;
     return h?.permissionDecisionReason &&
       { deny: h.permissionDecision === "deny", reason: h.permissionDecisionReason, rules: out.vibeAllow ?? undefined };
@@ -3254,7 +3271,9 @@ export default {
     await ctx.tool.hook("execute.before", async (event: any) => {
       if (["edit", "write", "patch", "apply_patch"].includes(event.tool)) {
         const { path, patch, patchText } = event.input ?? {};
-        const r = runHook("gate.py", { tool_input: { file_path: path, patch: patch ?? patchText } });
+        let cwd: string | undefined;
+        try { cwd = (await ctx.session.get({ sessionID: event.sessionID })).location.directory; } catch {}
+        const r = runHook("gate.py", { tool_input: { file_path: path, patch: patch ?? patchText }, cwd });
         let out: any;
         try { out = JSON.parse(r.stdout).hookSpecificOutput; } catch { return; }
         if (out?.permissionDecision === "deny") throw new Error(out.permissionDecisionReason);
@@ -3275,6 +3294,9 @@ export default {
       // --auto and run approve every "ask", so a gated command is refused there
       const g = gate(event.input?.command ?? "");
       if (g?.deny) throw new Error(g.reason);
+      // The prompt saw no workdir: a command gated only by it cannot be asked about
+      const w = !g && cwd ? gate(event.input?.command ?? "", cwd) : undefined;
+      if (w) throw new Error(`${w.reason} Run it from another directory with full paths, so the user can approve it.`);
       if (g && !canAsk) {
         throw new Error(`${g.reason} This ocd session cannot ask; restart it interactively with -a.`);
       }
