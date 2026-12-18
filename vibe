@@ -4265,13 +4265,16 @@ def sent_session(m):
     user = from_user(m)
     if not user and (m["dmarc"] != "pass" or m["from"].rsplit("@", 1)[-1] != m["dmarc_domain"]):
         return None
-    ref = m["in_reply_to"].strip("<>").lower()
-    rec = ref and read_json(os.path.join(MAIL_DIR, "sent", hashlib.sha256(ref.encode()).hexdigest()))
-    if not isinstance(rec, dict) or not isinstance(rec.get("to"), list):
-        return None
-    if not user and m["from"] not in [str(a).lower() for a in rec["to"]]:
-        return None
-    return live_session(rec.get("session"))
+    # A reply to the sender's own message names ours only in References: try the newest first
+    refs = [m["in_reply_to"].strip("<>")] + re.findall(r"<([^<>\s]{1,300})>", m["references"])[::-1][:20]
+    for ref in filter(None, (r.lower() for r in refs)):
+        rec = read_json(os.path.join(MAIL_DIR, "sent", hashlib.sha256(ref.encode()).hexdigest()))
+        if not isinstance(rec, dict) or not isinstance(rec.get("to"), list):
+            continue
+        if not user and m["from"] not in [str(a).lower() for a in rec["to"]]:
+            return None
+        return live_session(rec.get("session"))
+    return None
 
 
 def from_user(m):
@@ -4532,8 +4535,8 @@ def handle_alerts(alerts):
 
 def check_mail(payload):
     """The notice with every field type- and length-checked, or None."""
-    fields = {"key": 200, "from": 254, "to": 254, "in_reply_to": 998, "dmarc": 20, "dmarc_domain": 253,
-              "auto_submitted": 100}
+    fields = {"key": 200, "from": 254, "to": 254, "in_reply_to": 998, "references": 998, "dmarc": 20,
+              "dmarc_domain": 253, "auto_submitted": 100}
     if not isinstance(payload, dict) or type(payload.get("ts")) is not int:
         return None
     m = {k: payload.get(k) if payload.get(k) is not None else "" for k in fields}
