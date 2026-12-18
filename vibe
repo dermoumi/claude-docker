@@ -886,7 +886,7 @@ RUN apt-get update -y \
   && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends \
     curl build-essential git sudo openssh-client gnupg python3 python3-dev iproute2 socat \
-    libxcb1 xvfb python3-xlib ripgrep unzip nginx \
+    libxcb1 xvfb python3-xlib ripgrep unzip nginx pyflakes3 \
   && rm -rf /var/lib/apt/lists/*
 
 # pi needs a newer Node than Debian ships
