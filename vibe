@@ -2695,7 +2695,7 @@ PY
 # Docker and host-exec are gated only while their relay socket exists, and
 # matched where they run, not where they are merely named (grep docker).
 cat > "$HOOKS_DIR/gate.py" <<'PY'
-import sys, json, re, os
+import sys, json, re, os, base64
 if not os.environ.get("VIBE_AGENT"):
     sys.exit(0)
 # A query run has no UI to ask in; passing -q/-Q is the user's opt-in
@@ -2824,6 +2824,20 @@ OC_CONFIG = re.compile(r"(?<![\w-])opencode\.jsonc?\b|/etc/opencode\b|"
 # Run from inside, or cd'd into, one of their directories: relative names then say nothing
 OC_DIR = re.compile(r"/\.opencode(?:/|$)|/\.config/opencode(?:/|$)|^/etc/opencode(?:/|$)")
 OC_CD = re.compile(r"(?<![\w-])(?:cd|pushd)\s+['\"]?[^\s;&|'\"]*(?:\.opencode|\.config/opencode|/etc/opencode)\b")
+# What signs in to OpenCode's API, and what makes a request to it a write
+def service_password():
+    try:
+        with open(os.path.expanduser("~/.config/opencode/service.json")) as f:
+            return json.load(f).get("password")
+    except Exception:
+        return None
+
+
+OC_SECRETS = [p for p in (os.environ.get("OPENCODE_PASSWORD"), service_password()) if isinstance(p, str) and len(p) >= 8]
+OC_SECRETS += [base64.b64encode(x.encode()).decode().rstrip("=") for p in list(OC_SECRETS) for x in (f"opencode:{p}", p)]
+API_WRITE = re.compile(r"(?<![\w-])-[A-Za-z]*[dFTX](?![A-Za-z-])|"
+                       r"--(?:request|data[\w-]*|json|form[\w-]*|upload-file|post-data|post-file|method)\b|"
+                       r"(?i:\b(?:post|put|patch|delete)\b)|\b(?:data|json|body)\s*[=:]")
 READ_OK = SOCK_OK | {"cat", "head", "tail", "less", "wc", "diff", "cmp", "md5sum", "sha256sum",
                      "cut", "nl", "jq"}
 
@@ -2859,9 +2873,13 @@ def tampering():
             not all(w[0] in READ_OK | SOCK_OK for w in words):
         return "deny", "it would answer a permission prompt itself"
     # Prompting a session through the API could post host-allow or commit as if from the user
-    if re.search(r"/session/[^/\s]+/(prompt|message)\b|session\.prompt", text, re.I) and \
+    if re.search(r"/session/[^/\s]+/(prompt|message|synthetic)\b|session\.prompt", text, re.I) and \
             not all(w[0] in READ_OK | SOCK_OK for w in words):
         return "ask", "this may send a session a message as if it came from the user"
+    authed = "OPENCODE_PASSWORD" in text or "service.json" in text or re.search(r"\bopencode\s+api\b", text) \
+        or any(x in text for x in OC_SECRETS)
+    if authed and API_WRITE.search(text) and not all(w[0] in READ_OK | SOCK_OK for w in words):
+        return "ask", "this may write to OpenCode's own API as if it came from the user"
     # Matched over the whole text: a test agent or a prompt that only mentions them asks instead
     if client and re.search(r"permission", text, re.I) and re.search(r"reply|decision", text, re.I):
         return "ask", "this mentions permission replies next to a network client or agent"
@@ -3182,10 +3200,37 @@ install_oc_plugin() {
 }
 install_oc_plugin vibe-guard <<'TS'
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "..", "vibe-hooks");
+
+function servicePassword() {
+  try { return JSON.parse(readFileSync(join(homedir(), ".config/opencode/service.json"), "utf8")).password; } catch {}
+}
+const SECRETS = [process.env.OPENCODE_PASSWORD, servicePassword()]
+  .filter((p): p is string => typeof p === "string" && p.length >= 8)
+  .flatMap((p) => [p, btoa(`opencode:${p}`).replace(/=+$/, ""), btoa(p).replace(/=+$/, "")]);
+// nginx serves the API on every interface, so this machine's own names count as loopback
+const SELF = new Set([hostname().toLowerCase(),
+  ...Object.values(networkInterfaces()).flat().map((a) => String(a?.address ?? "").toLowerCase())]);
+
+// OpenCode's own API: a fetch there with its password could answer the agent's permission prompts
+function ownServer(url: string, meta: unknown) {
+  let host = "";
+  try {
+    const u = new URL(url);
+    if (u.username || u.password) return true;
+    host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  } catch { return true; }
+  if (/^(localhost|.*\.localhost|0\.0\.0\.0|::|::1|127\..*|::ffff:(127\.|7f).*)$/.test(host) || SELF.has(host)) return true;
+  let text = url;
+  try { text += decodeURIComponent(url); } catch {}
+  try { text += JSON.stringify(meta) ?? ""; } catch {}
+  return SECRETS.some((s) => text.includes(s));
+}
 
 function runHook(name: string, payload: object) {
   return spawnSync("/usr/bin/python3", ["-E", "-s", join(HOOKS, name)], {
@@ -3227,6 +3272,16 @@ export default {
   async setup(ctx: any) {
     let canAsk = false;
     const stop = new AbortController();
+    if (typeof ctx.permission?.hook === "function") {
+      await ctx.permission.hook("evaluate", (event: any) => {
+        if (event.action !== "webfetch") return;
+        if ((event.resources ?? []).some((u: unknown) => ownServer(String(u), event.metadata))) {
+          event.effect = "deny";
+          event.message = "vibe: refused, a fetch to this machine or with OpenCode's password could answer " +
+            "permission prompts. Use the shell, where the user approves.";
+        }
+      });
+    }
     if (process.env.VIBE_CAN_ASK === "1" && typeof ctx.permission?.hook === "function") {
       await ctx.permission.hook("evaluate", (event: any) => {
         if (event.action !== "shell") return;
