@@ -3258,8 +3258,32 @@ const sessionRules: string[] = [];
 const commitOK = new Map<string, boolean>();
 const commitNote = new Map<string, string>();
 // Prompts carry no origin, so none approves a commit soon after a script that may send one
-const PROMPTS = /\bsession\b|automation/;
+const PROMPTS = /\bsession\b/;
 let promptedAt = 0;
+// Prompt automations' texts: when one fires, its prompt approves no commit
+let autoPrompts: string[] = [];
+const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+const fromAutomation = (text: string) => autoPrompts.some((p) => norm(text).includes(p));
+
+async function loadAutomations() {
+  const port = process.env.VIBE_OC_PORT, pw = process.env.OPENCODE_PASSWORD;
+  if (!port || !pw) return;
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/experimental/automation`,
+      { headers: { authorization: "Basic " + btoa(`opencode:${pw}`) } });
+    const body = await r.json();
+    const list: any[] = Array.isArray(body) ? body : body?.data ?? [];
+    autoPrompts = list.filter((a) => a.action?.type === "prompt").map((a) => norm(String(a.action.prompt)))
+      .filter((p) => p.length >= 8);
+  } catch {}
+}
+
+async function watchAutomations(signal: AbortSignal) {
+  while (!signal.aborted) {
+    await loadAutomations();
+    await new Promise((done) => setTimeout(done, 60_000));
+  }
+}
 const pending = new Map<string, { sessionID: string; rules: string[] }>();
 
 type Gate = { deny: boolean; reason: string; rules?: string[] };
@@ -3291,8 +3315,23 @@ export default {
   async setup(ctx: any) {
     let canAsk = false;
     const stop = new AbortController();
+    void watchAutomations(stop.signal);
     if (typeof ctx.permission?.hook === "function") {
       await ctx.permission.hook("evaluate", (event: any) => {
+        // Checked once when an automation is created, then run unattended on every trigger
+        const meta = event.metadata ?? {};
+        if (meta.unattended) {
+          const cmds = typeof meta.command === "string" ? [meta.command]
+            : event.action === "shell" ? (event.resources ?? []).map(String) : [];
+          const guard = cmds.some((c: string) => runHook("commit_guard.py",
+            { tool_input: { command: c }, session_id: event.sessionID, commit_approved: false }).status === 2);
+          if (/\bsession\b|\bopencode\b/.test(String(meta.code ?? "")) || guard || review(cmds)) {
+            event.effect = "deny";
+            event.message = "vibe: refused, an automation would run this unattended, where vibe cannot ask " +
+              "before each run. Run host-exec, docker and commits yourself, and let automations prompt a session instead.";
+            return;
+          }
+        }
         if (event.action !== "webfetch") return;
         if ((event.resources ?? []).some((u: unknown) => ownServer(String(u), event.metadata))) {
           event.effect = "deny";
@@ -3341,6 +3380,8 @@ export default {
         const sid = event.sessionID, until = promptedAt + 30 * 60_000;
         const note = !out.vibeCommit ? ""
           : tagged ? "the prompt asking for it came from a webhook or automation, which never approves a commit."
+          : fromAutomation(String(event.prompt.text)) ? "the prompt asking for it is a prompt automation's, " +
+            "which never approves a commit."
           : Date.now() < until ? "a Code Mode script that may prompt sessions ran lately, so no prompt approves a " +
             `commit until ${new Date(until).toISOString().slice(11, 16)} UTC. Ask the user to say "commit" then.`
           : "";
@@ -3400,6 +3441,7 @@ export default {
 
     // The edit already landed, so a block can only be reported to the model.
     await ctx.tool.hook("execute.after", (event: any) => {
+      if (event.tool === "execute" && /automation/.test(String(event.input?.code ?? ""))) void loadAutomations();
       if (event.status !== "completed" || !["edit", "write"].includes(event.tool)) return;
       const { path, content, oldString, newString } = event.input ?? {};
       const r = runHook("comment_guard.py", {
@@ -5027,7 +5069,7 @@ EOF
 # The container stops when opencode or nginx exits; the webhook receiver is
 # restarted instead. One TERM each: a second one makes opencode abandon its
 # shutdown.
-opencode serve --hostname 127.0.0.1 --port $((port + 1)) &
+VIBE_OC_PORT=$((port + 1)) opencode serve --hostname 127.0.0.1 --port $((port + 1)) &
 oc=\$!
 nginx -c "\$(dirname "\$0")/nginx.conf" &
 ng=\$!
