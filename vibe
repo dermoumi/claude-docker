@@ -3869,6 +3869,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from fnmatch import fnmatchcase
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 LISTEN, OPENCODE = int(sys.argv[1]), int(sys.argv[2])
@@ -3949,9 +3950,21 @@ USER_MERGE = (
     "{approver} approved {repo}#{n} at {short} ({whose}). You marked it for the user to merge: do not merge it. "
     "Say in one line that it is approved and waiting on their merge; a prompt follows when they merge it."
 )
+CHECKS_FAILED = (
+    "{approver} approved {repo}#{n} at {short} ({whose}), but its required checks did not pass: {names}. "
+    "Do not merge. Find out why, fix it and push, which makes the approval stale so they approve again; "
+    "say in one line what failed."
+)
+CHECKS_STUCK = (
+    "{approver} approved {repo}#{n} at {short} ({whose}), but its required checks are still pending after "
+    "{hours} hours: {names}. Do not merge; say so in one line so the user can look."
+)
+CHECK_POLL, CHECK_WAIT, MAX_WAITERS = 30, 3 * 3600, 20
+CONTEXT_RE = re.compile(r"[\w ./:()*-]{1,100}")
 
 jobs = queue.Queue(maxsize=32)
 delivered = {}
+waiting = set()
 # Mail runs in the HTTP thread, Forgejo in the worker thread
 lock = threading.Lock()
 
@@ -4038,7 +4051,46 @@ def verify(repo, n):
     approver = ok[0]["user"]["login"]
     if not LOGIN_RE.fullmatch(approver):
         return None, "unexpected approver login"
-    return (approver, sha, ref, ok[0]), None
+    return (approver, sha, ref, base["ref"], ok[0]), None
+
+
+def checks(repo, base, sha):
+    """("pass" | "pending" | "failed", contexts not passing) for the base branch's required checks, as Forgejo
+    merges: every required pattern needs a successful status, and with no patterns every status must succeed."""
+    branch = forge(f"/repos/{repo}/branches/{urllib.parse.quote(base, safe='')}")
+    if not branch.get("enable_status_check"):
+        return "pass", []
+    statuses = forge(f"/repos/{repo}/commits/{sha}/status?limit=50").get("statuses") or []
+    patterns = branch.get("status_check_contexts") or []
+    states = {s.get("context"): s.get("status") for s in statuses if isinstance(s.get("context"), str)}
+    if patterns:
+        states = {c: st for c, st in states.items() if any(fnmatchcase(c, p) for p in patterns)}
+        states.update({p: "pending" for p in patterns if not any(fnmatchcase(c, p) for c in states)})
+    pending = [c for c, st in states.items() if st == "pending"]
+    failed = [c for c, st in states.items() if st != "success"]
+    state, bad = ("pending", pending) if pending else ("failed", failed) if failed else ("pass", [])
+    return state, [c if CONTEXT_RE.fullmatch(c) else "a check" for c in bad][:10]
+
+
+def await_checks(repo, n, sha, key):
+    """Polls until the required checks settle, the head moves or the PR closes, then hands back to handle."""
+    deadline = time.time() + CHECK_WAIT
+    try:
+        while time.time() < deadline:
+            time.sleep(CHECK_POLL)
+            try:
+                pr = forge(f"/repos/{repo}/pulls/{n}")
+                if pr["state"] != "open" or pr["head"]["sha"] != sha:
+                    return log(f"{repo}#{n}: stopped waiting, closed or head moved")
+                if checks(repo, pr["base"]["ref"], sha)[0] != "pending":
+                    break
+            except Exception as e:
+                log(f"{repo}#{n}: check poll failed, {type(e).__name__}: {e}")
+    finally:
+        with lock:
+            waiting.discard(key)
+    # handle verifies the approval again, so one withdrawn meanwhile is dropped there
+    jobs.put((f"{repo}#{n} approval", handle, (repo, n, True)))
 
 
 def git(directory, *args):
@@ -4137,22 +4189,39 @@ def find_session(repo, ref):
     return best and best["id"]
 
 
-def handle(repo, n):
+def handle(repo, n, waited=False):
     found, reason = verify(repo, n)
     if not found:
         return log(f"{repo}#{n}: dropped, {reason}")
-    approver, sha, ref, review = found
+    approver, sha, ref, base, review = found
     key = (repo.lower(), n, sha)
     if key in delivered:
         return log(f"{repo}#{n}: already delivered for {sha[:12]}")
+    user_merge = os.path.exists(record_path("pr-user-merge", repo, n))
+    # The user's merge runs the checks for -m PRs, so there is nothing to wait for
+    state, names = ("pass", []) if user_merge else checks(repo, base, sha)
+    if state == "pending" and not waited:
+        with lock:
+            if key in waiting:
+                return log(f"{repo}#{n}: already waiting for checks on {sha[:12]}")
+            full = len(waiting) >= MAX_WAITERS
+            if not full:
+                waiting.add(key)
+        if full:
+            # Too many waiters: prompt now, and the agent's merge is refused until the checks pass
+            state = "pass"
+        else:
+            threading.Thread(target=await_checks, args=(repo, n, sha, key), daemon=True).start()
+            return log(f"{repo}#{n}: waiting for required checks on {sha[:12]}")
     sid = recorded_session(repo, n) or find_session(repo, ref)
     whose = "your PR"
     if not sid:
         # The opening session is gone; a standing session takes it rather than the approval being lost
         sid = fixed_session("forgejo", "Forgejo")
         whose = f"its session is gone; branch {ref}"
-    template = USER_MERGE if os.path.exists(record_path("pr-user-merge", repo, n)) else TEMPLATE
-    text = template.format(approver=approver, repo=repo, n=n, sha=sha, short=sha[:12], whose=whose)
+    template = USER_MERGE if user_merge else {"pending": CHECKS_STUCK, "failed": CHECKS_FAILED}.get(state, TEMPLATE)
+    text = template.format(approver=approver, repo=repo, n=n, sha=sha, short=sha[:12], whose=whose,
+                           names=", ".join(names), hours=CHECK_WAIT // 3600)
     lines = line_comments(repo, n, review, True)
     if lines or str(review.get("body") or "").strip():
         text += (f"\nRead their note with the approval before acting on the above: {quote(review.get('body'))}\n"
