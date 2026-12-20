@@ -2742,10 +2742,13 @@ def runs(cmd, progs, sock, env=None):
     # Each segment starts a command: split on operators, subshells and
     # substitutions. Quotes are dropped, not parsed, so a quoted ';' starts a
     # segment too: that errs toward asking, as `bash -c "x; docker ps"` needs.
+    # An assignment, even alone (PATH=/tmp/x; ls sock), changes what later names run
+    assigned = False
     for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", cmd):
         words = [w.strip("'\"\\") for w in seg.split()]
         words = [w for w in words if w]
         while words and (words[0] in KEYWORDS or re.match(r"\w+=", words[0])):
+            assigned = assigned or words[0] not in KEYWORDS
             words.pop(0)
         if env and env + "=" in seg:
             return True
@@ -2758,7 +2761,11 @@ def runs(cmd, progs, sock, env=None):
         names = {os.path.basename(w) for w in words}
         if head in progs or (head in WRAP and names & progs):
             return True
-        if (re.search(sock, seg) or "agent-relay" in seg) and head not in SOCK_OK:
+        # A reader counts only run by name, with no env prefix or option that runs a program
+        reader = head in SOCK_OK and not assigned and not unsafe_args(head, words) and "$'" not in cmd \
+            and '$"' not in cmd \
+            and os.path.dirname(words[0]) in ("", "/bin", "/usr/bin", "/usr/local/bin")
+        if (re.search(sock, seg) or "agent-relay" in seg) and not reader:
             return True
     return False
 
@@ -2857,8 +2864,46 @@ OC_SECRETS += [base64.b64encode(x.encode()).decode().rstrip("=") for p in list(O
 API_WRITE = re.compile(r"(?<![\w-])-[A-Za-z]*[dFTX](?![A-Za-z-])|"
                        r"--(?:request|data[\w-]*|json|form[\w-]*|upload-file|post-data|post-file|method)\b|"
                        r"(?i:\b(?:post|put|patch|delete)\b)|\b(?:data|json|body)\s*[=:]")
-READ_OK = SOCK_OK | {"cat", "head", "tail", "less", "wc", "diff", "cmp", "md5sum", "sha256sum",
+READ_OK = SOCK_OK | {"cat", "head", "tail", "wc", "diff", "cmp", "md5sum", "sha256sum",
                      "cut", "nl", "jq"}
+# Fd dups and /dev/null stripped from the raw command, so quotes can't fake their end
+redirs = re.sub(r"\d*>&(?:\d+|-)(?=[\s;&|)]|$)|(?:&|\d*)>>?[ \t]*/dev/null(?=[\s;&|)]|$)", "",
+                cmd.replace("\\\n", ""))
+
+def unsafe_args(name, words):
+    words = [re.sub(r"[\\'\"]", "", x) for x in words]
+    if name == "rg":
+        return any(x.startswith(("--pre", "--hostname-bin")) for x in words)
+    if name == "printf":
+        return any(re.match(r"-\w*v", x) for x in words)
+    if name == "[[":
+        return any(re.search(r"\w=", x) for x in words)
+    return name == "file" and any(x.startswith("--c") or re.match(r"-[a-zA-Z]*C", x) for x in words)
+
+def commands(text):
+    # (words, assigned) per command; substitutions yield their own, leaving _sub_ as an argument
+    while m := re.search(r"[$<>]\(([^()]*)\)", text):
+        yield from commands(m.group(1))
+        text = text[:m.start()] + "_sub_" + text[m.end():]
+    for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", text):
+        words, assigned = seg.split(), False
+        while words and (words[0] in KEYWORDS or re.match(r"\w+=", words[0])):
+            assigned = assigned or words[0] not in KEYWORDS
+            words.pop(0)
+        if words or assigned:
+            yield words, assigned
+
+def read_only(ok=READ_OK):
+    # No output redirect, no env assignment, and every command a known reader run by name
+    # $'...' and $"..." quoting can spell any option, so they are never plain reads
+    if ">" in redirs or "$'" in cmd or '$"' in cmd:
+        return False
+    for words, assigned in commands(re.sub(r"[\\'\"]", "", redirs)):
+        where, name = os.path.split(words[0]) if words else ("?", "")
+        if assigned or where not in ("", "/bin", "/usr/bin", "/usr/local/bin") or name not in ok \
+                or unsafe_args(name, words):
+            return False
+    return True
 
 def segments(text):
     for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", text):
@@ -2873,15 +2918,13 @@ def tampering():
     # The agent changing what guards it, or approving itself: (decision, why)
     if GUARDED.search(plain):
         # Deny only writes that name a guard; a guard mentioned beside another redirect asks
-        # Stripped from the raw command: a quoted or escaped space must not pass for the end of >&1
-        redirs = re.sub(r"\d*>&\d+(?=[\s;&|)]|$)|\d*>>?[ \t]*/dev/null(?=[\s;&|)]|$)", "", cmd.replace("\\\n", ""))
         targets = re.findall(r">>?[|&]?[ \t]*([^\s;&|()<>]+)", plain)
         if any(GUARDED.search(t) for t in targets) or (">" in redirs and GUARDED_CD.search(plain)):
             return "deny", "the allowlist and vibe's guards change only through host-allow and vibe itself"
-        if ">" in redirs or any(w[0] not in READ_OK for w in segments(plain)):
+        if not read_only():
             return "ask", "this may change the allowlist or vibe's guards"
     inside = data.get("cwd") and OC_DIR.search(os.path.realpath(str(data["cwd"])))
-    if (OC_CONFIG.search(plain) or OC_CD.search(plain) or inside) and any(w[0] not in READ_OK for w in segments(plain)):
+    if (OC_CONFIG.search(plain) or OC_CD.search(plain) or inside) and not read_only():
         return "ask", "this may change OpenCode's config or plugins, which load outside vibe's gates"
     import urllib.parse
     text = urllib.parse.unquote(plain)
@@ -2893,15 +2936,15 @@ def tampering():
     # command only reads text, whatever runs them (bun, /dev/tcp, a renamed curl)
     if re.search(r"/(permission|form)/[^/\s]+/reply|/permission/saved|"
                  r"(permission|form)\.reply|permission\.saved\.", text, re.I) and \
-            not all(w[0] in READ_OK | SOCK_OK for w in words):
+            not read_only():
         return "deny", "it would answer a permission prompt itself"
     # Prompting a session through the API could post host-allow or commit as if from the user
     if re.search(r"/session/[^/\s]+/(prompt|message|synthetic)\b|session\.prompt", text, re.I) and \
-            not all(w[0] in READ_OK | SOCK_OK for w in words):
+            not read_only():
         return "ask", "this may send a session a message as if it came from the user"
     authed = "OPENCODE_PASSWORD" in text or "service.json" in text or re.search(r"\bopencode\s+api\b", text) \
         or any(x in text for x in OC_SECRETS)
-    if authed and API_WRITE.search(text) and not all(w[0] in READ_OK | SOCK_OK for w in words):
+    if authed and API_WRITE.search(text) and not read_only():
         return "ask", "this may write to OpenCode's own API as if it came from the user"
     # Matched over the whole text: a test agent or a prompt that only mentions them asks instead
     if client and re.search(r"permission", text, re.I) and re.search(r"reply|decision", text, re.I):
@@ -2974,6 +3017,9 @@ DOCKER_RO_GROUPS = {"container": {"ls", "list", "ps", "inspect", "logs", "top", 
                     "system": {"df", "info"}}
 
 def docker_read_only(cmd):
+    # Whole command first: a socket mention by anything but a plain reader is never read-only
+    if runs(cmd, set(), "docker.sock") or any(a for _, a in commands(cmd)):
+        return False
     for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", cmd):
         if not runs(seg, DOCKER, "docker.sock", "DOCKER_HOST"):
             continue
