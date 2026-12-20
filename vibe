@@ -2830,6 +2830,7 @@ LAUNCH = WRAP | {"npx", "bunx", "uvx", "pnpm", "yarn", "bun", "uv", "direnv", "m
                  "poetry", "pipenv", "nix"}
 # The allowlist, the hooks and the plugins that run them, written as paths
 GUARDED = re.compile(r"\.vibe-allow|/vibe-hooks\b|vibe-hooks/|/vibe-guard\.ts|vibe-commit-approved")
+GUARDED_CD = re.compile(r"(?<![\w-])(?:cd|pushd)\s+[^;&|\n]*(?:\.vibe-allow|vibe-hooks)")
 # OpenCode loads these live: a plugin, tool or MCP server there runs outside every gate
 OC_CONFIG = re.compile(r"(?<![\w-])opencode\.jsonc?\b|/etc/opencode\b|"
                        r"(?<![\w-])\.opencode/(?:plugins?|tools?|commands?)\b|"
@@ -2866,9 +2867,13 @@ def segments(text):
 def tampering():
     # The agent changing what guards it, or approving itself: (decision, why)
     if GUARDED.search(plain):
-        if ">" in re.sub(r"\d*>&\d|\d*>>?\s*/dev/null|[-=]>", "", cmd):
+        # Deny only writes that name a guard; a guard mentioned beside another redirect asks
+        # Stripped from the raw command: a quoted or escaped space must not pass for the end of >&1
+        redirs = re.sub(r"\d*>&\d+(?=[\s;&|)]|$)|\d*>>?[ \t]*/dev/null(?=[\s;&|)]|$)", "", cmd.replace("\\\n", ""))
+        targets = re.findall(r">>?[|&]?[ \t]*([^\s;&|()<>]+)", plain)
+        if any(GUARDED.search(t) for t in targets) or (">" in redirs and GUARDED_CD.search(plain)):
             return "deny", "the allowlist and vibe's guards change only through host-allow and vibe itself"
-        if any(w[0] not in READ_OK for w in segments(plain)):
+        if ">" in redirs or any(w[0] not in READ_OK for w in segments(plain)):
             return "ask", "this may change the allowlist or vibe's guards"
     inside = data.get("cwd") and OC_DIR.search(os.path.realpath(str(data["cwd"])))
     if (OC_CONFIG.search(plain) or OC_CD.search(plain) or inside) and any(w[0] not in READ_OK for w in segments(plain)):
