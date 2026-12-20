@@ -72,6 +72,8 @@ usage() {
         With forgejo.json or mail.json in ~/.vibe/serve-hooks, port 4098 takes
         webhooks: Forgejo approvals prompt the session that opened the PR, and
         mail notices go to the session it replies to or a Mail session.
+        A git config in ~/.vibe/serve-git/config is included after the
+        host's ~/.gitconfig, for settings like the agents' own identity.
         With container=NAME in ~/.vibe/.ocd-serve-config and NAME running,
         ocd opens sessions on that serve container instead of its own server" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
@@ -427,7 +429,10 @@ if [[ -n "${GPG_PUBKEYS:-}" && ! -f /tmp/.gpg_keys_imported ]]; then
   touch /tmp/.gpg_keys_imported
 fi
 
-if [[ -f /tmp/host_gitconfig ]]; then
+if [[ -f /tmp/serve_git/config ]]; then
+  rm -f "$HOME/.gitconfig"
+  printf "[include]\n\tpath = /tmp/host_gitconfig\n\tpath = /tmp/serve_git/config\n" > "$HOME/.gitconfig"
+elif [[ -f /tmp/host_gitconfig ]]; then
   ln -sf /tmp/host_gitconfig "$HOME/.gitconfig"
 fi
 
@@ -5189,6 +5194,8 @@ EOF
   fi
   if [[ -f "$HOME/.gitconfig" ]]; then vols+=(-v "$HOME/.gitconfig:/tmp/host_gitconfig:ro"); fi
   if [[ -d "$HOME/.config/gh" ]]; then vols+=(-v "$HOME/.config/gh:/tmp/host_gh_config"); fi
+  # Git settings layered over the host's for the agents only, e.g. their own identity
+  if [[ -f "$VIBE_HOME/serve-git$suffix/config" ]]; then vols+=(-v "$VIBE_HOME/serve-git$suffix:/tmp/serve_git:ro"); fi
   for i in "${!MOUNT_DIRS[@]}"; do
     vols+=(-v "${MOUNT_DIRS[$i]}:${MOUNT_TARGETS[$i]}:${MOUNT_MODES[$i]}")
   done
