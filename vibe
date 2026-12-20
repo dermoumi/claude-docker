@@ -2738,11 +2738,17 @@ KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "time", "!"}
 SOCK_OK = {"ls", "stat", "test", "[", "[[", "file", "grep", "rg", "echo",
            "printf", "readlink", "realpath"}
 
+RELAY_OK = {"ls", "stat", "test", "[", "[[", "readlink", "realpath"}
+
+def plain_reader(words, ok):
+    where, name = os.path.split(words[0])
+    return where in ("", "/bin", "/usr/bin", "/usr/local/bin") and name in ok and not unsafe_args(name, words)
+
 def runs(cmd, progs, sock, env=None):
     # Each segment starts a command: split on operators, subshells and
     # substitutions. Quotes are dropped, not parsed, so a quoted ';' starts a
     # segment too: that errs toward asking, as `bash -c "x; docker ps"` needs.
-    # An assignment, even alone (PATH=/tmp/x; ls sock), changes what later names run
+    # Anything but a plain reader (PATH=, export, alias, a function, for, read) may rebind later names
     assigned = False
     for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", cmd):
         words = [w.strip("'\"\\") for w in seg.split()]
@@ -2761,18 +2767,19 @@ def runs(cmd, progs, sock, env=None):
         names = {os.path.basename(w) for w in words}
         if head in progs or (head in WRAP and names & progs):
             return True
-        # A reader counts only run by name, with no env prefix or option that runs a program
-        reader = head in SOCK_OK and not assigned and not unsafe_args(head, words) and "$'" not in cmd \
-            and '$"' not in cmd \
-            and os.path.dirname(words[0]) in ("", "/bin", "/usr/bin", "/usr/local/bin")
+        # In the relay dir, only readers that print no file contents
+        ok = RELAY_OK if "agent-relay" in seg else SOCK_OK
+        reader = not assigned and plain_reader(words, ok) and "$'" not in cmd and '$"' not in cmd
         if (re.search(sock, seg) or "agent-relay" in seg) and not reader:
             return True
+        assigned = assigned or not plain_reader(words, READ_OK)
     return False
 
 # Each relay socket is the access itself: a session without -d or -H removes
 # it, and the shared container regains it whenever any session passes the flag.
 RELAY = "/tmp/agent-relay/"
-# macOS relays host-exec over TCP: host.port and host.token stand in for host.sock
+# macOS relays host-exec over TCP: host.port and host.token stand in for host.sock.
+# These checks match what a command names, so they stop slips, not an agent set on reading the token.
 HOSTFILE = r"(?<![\w.])host\.(sock|port|token)\b"
 HOSTED = os.path.exists(RELAY + "host.sock") or os.path.exists(RELAY + "host.port")
 try:
@@ -2809,12 +2816,13 @@ def obfuscated():
     hidden = "host-exec" in plain and not re.search(r"(?:^|[;&|\n]\s*)host-exec(?:\s|$)", cmd)
     segs = re.split(r"[;&|(){}\n]", cmd)
     heads = {os.path.basename(w[0].strip("'\"")) for w in (g.split() for g in segs) if w}
-    if (re.search(HOSTFILE, cmd) or "agent-relay" in cmd) and heads & CONNECT:
+    connects = heads & CONNECT or re.search(r"/dev/(?:tcp|udp)/", plain)
+    if (re.search(HOSTFILE, cmd) or "agent-relay" in cmd) and connects:
         return "it reaches for the host relay directly"
     # With the token, a raw connection to the macOS listener needs no relay path
     if re.search(r"(?<![\w.])host\.token\b", plain):
         return "only host-exec itself reads the relay token"
-    if PORT and re.search(rf"(?<!\d){PORT}(?!\d)", plain) and heads & CONNECT:
+    if PORT and re.search(rf"(?<!\d){PORT}(?!\d)", plain) and connects:
         return "it reaches for the host relay port directly"
     for seg in segs:
         words = [w.strip("'\"") for w in seg.split()]
@@ -2980,6 +2988,8 @@ elif HOSTED and (why := obfuscated()):
     decision = "deny"
     reason = (f"vibe: refused, {why}. Host access goes through a plain "
               "host-exec PROGRAM ARGS call, written out in the command.")
+elif PORT and re.search(r"/dev/(?:tcp|udp)/", plain):
+    reason = "vibe: a raw connection could reach the host relay port, however it is computed. Approve each call."
 elif HOSTED and handed():
     reason = "vibe: host-exec is named next to a command that could run it. Approve each call."
 elif HOSTED and (runs(cmd, {"host-exec"}, HOSTFILE) or runs(plain, {"host-exec"}, HOSTFILE)):
@@ -3018,8 +3028,16 @@ DOCKER_RO_GROUPS = {"container": {"ls", "list", "ps", "inspect", "logs", "top", 
 
 def docker_read_only(cmd):
     # Whole command first: a socket mention by anything but a plain reader is never read-only
-    if runs(cmd, set(), "docker.sock") or any(a for _, a in commands(cmd)):
+    if runs(cmd, set(), "docker.sock"):
         return False
+    # Every other command a plain reader, since an alias, function or PATH change could rebind docker
+    text = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "_q_", redirs)
+    # A quote, escape, comment or heredoc left over means the pairing above may be wrong
+    if re.search(r"['\"\\#]|<<", text):
+        return False
+    for words, assigned in commands(text):
+        if assigned or words and words[0] != "docker" and not plain_reader(words, READ_OK):
+            return False
     for seg in re.split(r"\$\(|<\(|>\(|[;&|(){}`\n]", cmd):
         if not runs(seg, DOCKER, "docker.sock", "DOCKER_HOST"):
             continue
