@@ -894,19 +894,19 @@ RUN apt-get update -y \
     libxcb1 xvfb python3-xlib ripgrep unzip nginx pyflakes3 \
   && rm -rf /var/lib/apt/lists/*
 
-# pi needs a newer Node than Debian ships
+# Node LTS from NodeSource (Debian's is too old for pi); its nodejs bundles npm.
 ARG AGENT=claude
 ENV VIBE_AGENT=$AGENT
-RUN if [ "$AGENT" = pi ]; then \
-      apt-get update -y \
-      && apt-get install -y --no-install-recommends ca-certificates \
-      && curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
-      && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh \
-      && apt-get install -y --no-install-recommends nodejs; \
-    else \
-      apt-get update -y && apt-get install -y --no-install-recommends nodejs npm; \
-    fi \
+RUN apt-get update -y \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && curl -fsSL https://deb.nodesource.com/setup_26.x -o /tmp/nodesource.sh \
+  && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh \
+  && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/*
+
+# Only Chromium's system libraries: Playwright and its browsers live in ~/.vibe/tools.
+RUN npx -y playwright@1.66.1 install-deps chromium \
+  && rm -rf /var/lib/apt/lists/* /root/.npm
 
 RUN curl -fsSL https://download.docker.com/linux/debian/gpg -o /usr/share/keyrings/docker.asc \
   && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
@@ -5153,7 +5153,7 @@ Docker and host-exec calls are gated. Read-only commands on their allowlists run
 
 Approval prompts are the user's control over the host: never route around them, whether through scripts, raw sockets or this server's own API.
 
-kubectl, helm, argocd, aws, gh, glab, sops, age, tofu, ansible, direnv and jq are installed in this container. If a task needs another tool, install it here yourself (apt, pipx, npm, release binaries) without asking; installs vanish when the server is rebuilt, so mention any you needed and the user may add them to the vibe image. If a credential is missing, tell the user instead of working around it.
+kubectl, helm, argocd, aws, gh, glab, sops, age, tofu, ansible, direnv, jq and Node 26 (npm, npx) are installed in this container, plus the system libraries headless Chromium needs. If a task needs another tool, install it here yourself (apt, pipx, npm, release binaries) without asking; installs vanish when the server is rebuilt, so mention any you needed and the user may add them to the vibe image. If a credential is missing, tell the user instead of working around it.
 
 Each project keeps its context in .opencode/, shared by all its worktrees. On the project's default branch, BACKLOG.md and PROGRESS.md at .opencode/ root are the project-wide files. On any other branch, keep them in .opencode/branches/<branch>/ (slashes become dashes) and read the root ones for global context. MEMORY.md and .opencode/memory/ are shared.
 
