@@ -74,7 +74,8 @@ usage() {
         mail notices go to the session it replies to or a Mail session.
         With VIBE_DROP_URL=https://HOST/drop and VIBE_DROP_RECIPIENT=age1...,
         HTTPS also serves a page there to send the agents secrets and files,
-        encrypted into ~/.vibe/dropbox. The proxy must set X-Vibe-Signin: 1
+        encrypted into ~/.vibe/dropbox. With ?session=ID it also tells that
+        session, if the webhook receiver below runs. The proxy must set X-Vibe-Signin: 1
         on /drop after its login, and clear it everywhere else.
         A git config in ~/.vibe/serve-git/config is included after the
         host's ~/.gitconfig, for settings like the agents' own identity.
@@ -2479,7 +2480,9 @@ if m and os.environ.get("VIBE_AGENT"):
 # /name in Claude Code, /skill:name in pi, @name in OpenCode
 COMMIT_SKILLS = {"sync", "dontstop"}
 skill = re.match(r"(?:/(?:skill:)?|@)([\w.-]+)(?=\s|$)", prompt)
-if out := mark(bool(re.search(r"\bcommit(s|ted|ting)?\b", prompt, re.I) or skill and skill.group(1) in COMMIT_SKILLS)):
+# A dropped file's name is not the user's word
+said = re.sub(r"`[\w.-]+\.age`", " ", prompt)
+if out := mark(bool(re.search(r"\bcommit(s|ted|ting)?\b", said, re.I) or skill and skill.group(1) in COMMIT_SKILLS)):
     print(json.dumps(out))
 sys.exit(0)
 PY
@@ -3937,7 +3940,9 @@ alerts.json. New firing or resolved alerts prompt the standing Ops session in th
 configured directory. Only the alert's name, severity, namespace, status and
 fingerprint reach the prompt, each pattern-checked; the session reads the rest
 from Prometheus itself.
-nginx owns the public listener and forwards only those paths here.
+/drop: the drop page, behind the login, naming the files it just stored. The
+session gets a fixed sentence with those names, which approves nothing.
+nginx owns the public listeners and forwards only those paths here.
 Usage: webhooks.py LISTEN_PORT OPENCODE_PORT CONFIG_DIR (forgejo.json, mail.json, alerts.json)
 """
 import base64
@@ -4025,6 +4030,9 @@ FINGERPRINT_RE = re.compile(r"[0-9a-f]{16}")
 STARTS_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)")
 KEY_RE = re.compile(r"inbound/[A-Za-z0-9._@:-]+\.eml")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+DROPBOX = os.path.expanduser("~/.vibe/dropbox")
+DROP_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,220}\.age")
+MAX_DROPS = 50
 # Comments aren't idempotent, so late redeliveries and replays after a restart are dropped
 WINDOW, FORGE_TURNS_PER_HOUR = 600, 30
 TEMPLATE = (
@@ -4965,7 +4973,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        if not (self.path == "/hooks/forgejo" and CONF or self.path in ("/hooks/email", "/hooks/forward") and MAIL
+        if not (self.path == "/drop" or self.path == "/hooks/forgejo" and CONF or self.path in ("/hooks/email", "/hooks/forward") and MAIL
                 or self.path == "/hooks/alertmanager" and ALERTS):
             return self.reply(404, "unknown path")
         try:
@@ -4980,6 +4988,8 @@ class Handler(BaseHTTPRequestHandler):
             if not hmac.compare_digest(given, b"Bearer " + ALERT_TOKEN):
                 return self.reply(401, "bad token")
         body = self.rfile.read(size)
+        if self.path == "/drop":
+            return self.drop(body)
         if self.path == "/hooks/email":
             return self.email(body)
         if self.path == "/hooks/forward":
@@ -5049,6 +5059,34 @@ class Handler(BaseHTTPRequestHandler):
             handle_mail(m)
         except Exception as e:
             log(f"{m['key']}: failed, {type(e).__name__}: {e}")
+            return self.reply(502, "delivery failed")
+        self.reply(202, "")
+
+    def drop(self, body):
+        """nginx checked the login and that the page itself sent this. Only the names of stored files vary."""
+        try:
+            req = json.loads(body)
+            sid, names = req.get("session"), req.get("names")
+        except (ValueError, AttributeError):
+            return self.reply(400, "bad drop notice")
+        if not isinstance(names, list) or not 0 < len(names) <= MAX_DROPS:
+            return self.reply(400, "bad drop notice")
+        for name in names:
+            if not isinstance(name, str) or not DROP_RE.fullmatch(name):
+                return self.reply(400, "bad drop name")
+            path = os.path.join(DROPBOX, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                return self.reply(404, "no such drop")
+        # Inline, so the page can offer the message to copy when this fails
+        try:
+            if not live_session(sid, top=True):
+                return self.reply(404, "no such live session, or a subagent's")
+            files = ", ".join(f"`{name}`" for name in names)
+            text = f"I dropped {files} in your dropbox. (Sent by the drop page; it approves nothing.)"
+            if not deliver("drop", f"drop {sid} {files}", sid, text, {"source": "drop"}):
+                return self.reply(429, "over the hourly cap")
+        except Exception as e:
+            log(f"drop: failed, {type(e).__name__}: {e}")
             return self.reply(502, "delivery failed")
         self.reply(202, "")
 
@@ -5330,8 +5368,9 @@ li button { padding: 0 .6rem; }
 #status { min-height: 1.5rem; margin: 1rem 0; }
 #status.bad { color: var(--bad); }
 #done { padding: 1rem; }
-#done p { margin: 0 0 .75rem; }
-#message { display: block; margin-bottom: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#done p { margin: 0; }
+#paste { margin-bottom: .75rem; }
+#message { display: block; margin: .75rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -5350,15 +5389,20 @@ li button { padding: 0 .6rem; }
 <p id="status" role="status"></p>
 
 <section id="done" hidden>
+<div id="paste">
 <p>Sent. Paste this into your chat:</p>
 <code id="message"></code>
 <button id="copy" type="button">Copy message</button>
+</div>
+<p id="told">Sent, and your agent has been told.</p>
+<p>You can close this page, or send something else.</p>
 </section>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const MAX_BYTES = 100 * 1024 ** 2;
 const EXPIRED = "Your login has expired. Sign in from another tab, then send again.";
+const SESSION = new URLSearchParams(location.search).get("session") ?? "";
 let files = [];
 
 function showStatus(text, bad = false) {
@@ -5409,6 +5453,14 @@ function upload(body, label, name = "") {
   });
 }
 
+async function tellAgent(names) {
+  if (!/^ses_[A-Za-z0-9]+$/.test(SESSION)) return false;
+  const body = JSON.stringify({ session: SESSION, names });
+  const signal = AbortSignal.timeout(15000);
+  const answer = await fetch("/drop", { method: "POST", redirect: "manual", body, signal }).catch(() => null);
+  return answer?.status === 202;
+}
+
 async function send() {
   const text = $("text").value;
   if (!text && !files.length) return showStatus("Add some text or a file first.", true);
@@ -5436,8 +5488,11 @@ async function send() {
   } catch (error) {
     showStatus(`Could not send ${current}. ${error.message}`, true);
   }
+  const told = names.length > 0 && await tellAgent(names);
   setBusy(false);
   if (!names.length) return;
+  $("paste").hidden = told;
+  $("told").hidden = !told;
   $("message").textContent = `I dropped ${names.map((name) => `\`${name}\``).join(", ")} in your dropbox.`;
   $("done").hidden = false;
 }
@@ -5521,11 +5576,22 @@ start_server() {
     if [[ -n "$tls_conf" && "${VIBE_DROP_URL:-}" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/drop$ && "$VIBE_DROP_URL" != *:443/drop \
       && "${VIBE_DROP_RECIPIENT:-}" =~ ^age1[0-9a-z]{58}$ ]]; then
       drop_origin="${VIBE_DROP_URL%/drop}"
-      # Only the page itself may upload. A pattern, since a long plain map entry stops nginx from starting
+      # Only the page itself may upload or post a notice. A pattern, since a long plain map entry stops nginx from starting
       drop_map="map \"\$request_method:\$http_x_vibe_signin:\$http_sec_fetch_site:\$http_origin\" \$drop_refused {
     default 1;
     \"~^(GET|HEAD):1:\" 0;
-    \"~^PUT:1:same-origin:${drop_origin//./\\.}\$\" 0;
+    \"~^(PUT|POST):1:same-origin:${drop_origin//./\\.}\$\" 0;
+  }
+  # Uploads go to the drop container, notices for a session to the webhook receiver
+  map \$request_method \$drop_upstream {
+    default drop_page;
+    POST drop_notice;
+  }
+  upstream drop_page {
+    server unix:/tmp/agent-relay/drop/drop.sock;
+  }
+  upstream drop_notice {
+    server 127.0.0.1:$((port + 3));
   }"
       # HTTP/1.1, or nginx writes chunked uploads to disk unencrypted
       drop_conf="location = /drop {
@@ -5536,7 +5602,7 @@ start_server() {
         return 403;
       }
       client_max_body_size 100m;
-      proxy_pass http://unix:/tmp/agent-relay/drop/drop.sock;
+      proxy_pass http://\$drop_upstream;
       proxy_http_version 1.1;
       proxy_request_buffering off;
       proxy_set_header Host \$http_host;
@@ -5545,7 +5611,7 @@ start_server() {
       proxy_read_timeout 2m;
       proxy_send_timeout 2m;
     }"
-      drop_md="When you need a secret or a file from the user, send them to $VIBE_DROP_URL (up to 100 MB per file). Never ask for a secret in the chat. Drops arrive in ~/.vibe/dropbox as NAME.age, encrypted with age to $VIBE_DROP_RECIPIENT, and the page gives the user a message with the file names to paste here. Pipe a dropped secret from age -d straight into a proper store, never to the screen or an unencrypted file, and delete the drop once it is stored and checked. Files the user puts there by hand are not encrypted."$'\n\n'
+      drop_md="When you need a secret or a file from the user, send them to $VIBE_DROP_URL?session=ID (up to 100 MB per file), with your own session ID, OPENCODE_SESSION_ID in the shell. Never ask for a secret in the chat. Drops arrive in ~/.vibe/dropbox as NAME.age, encrypted with age to $VIBE_DROP_RECIPIENT, and the page sends that session a message with the file names, or gives it to the user to paste when it can't. End your turn while you wait for it. If you did not ask for a drop, say so and leave it alone. Pipe a dropped secret from age -d straight into a proper store, never to the screen or an unencrypted file, and delete the drop once it is stored and checked. Files the user puts there by hand are not encrypted."$'\n\n'
     else
       echo "$TOOL: drop page off: it needs serve-tls, VIBE_DROP_URL=https://HOST/drop and VIBE_DROP_RECIPIENT=age1..." >&2
     fi
