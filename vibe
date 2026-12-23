@@ -72,6 +72,10 @@ usage() {
         With forgejo.json or mail.json in ~/.vibe/serve-hooks, port 4098 takes
         webhooks: Forgejo approvals prompt the session that opened the PR, and
         mail notices go to the session it replies to or a Mail session.
+        With VIBE_DROP_URL=https://HOST/drop and VIBE_DROP_RECIPIENT=age1...,
+        HTTPS also serves a page there to send the agents secrets and files,
+        encrypted into ~/.vibe/dropbox. The proxy must set X-Vibe-Signin: 1
+        on /drop after its login, and clear it everywhere else.
         A git config in ~/.vibe/serve-git/config is included after the
         host's ~/.gitconfig, for settings like the agents' own identity.
         With container=NAME in ~/.vibe/.ocd-serve-config and NAME running,
@@ -1104,7 +1108,7 @@ fi
 
 SERVE_NAME="${TOOL}-serve${PROFILE:+-$PROFILE}"
 if ((SERVE && DOWN)); then
-  docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
+  docker rm -f "$SERVE_NAME" "$SERVE_NAME-drop" >/dev/null 2>&1 || true
   echo "$TOOL: stopped $SERVE_NAME" >&2
   exit 0
 fi
@@ -5089,13 +5093,389 @@ if __name__ == "__main__":
 PY
 }
 
+# Kept out of HOOKS_DIR, which sessions outside --serve can write
+write_drop() {
+  (umask 077; mkdir -p "$1"; cat > "$1/server.py") <<'PY'
+"""Write-only drop page: encrypts what it receives into the dropbox."""
+
+import base64
+import hashlib
+import os
+import re
+import shutil
+import socket
+import socketserver
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+DROPBOX = Path(os.environ.get("DROPBOX", "/dropbox"))
+SOCKET = Path(os.environ.get("SOCKET", "/run/drop/drop.sock"))
+RECIPIENT = os.environ["DROP_RECIPIENT"]
+MAX_BYTES = 100 * 1024**2
+MIN_FREE_BYTES = int(os.environ.get("MIN_FREE_BYTES", 10 * 1024**3))
+MAX_UPLOADS = 2
+CHUNK_BYTES = 1024**2
+
+PAGE = Path(__file__).with_name("index.html").read_bytes()
+
+
+def csp_hash(tag):
+    body = re.search(rb"<%b>(.*?)</%b>" % (tag, tag), PAGE, re.S)[1]
+    return "'sha256-" + base64.b64encode(hashlib.sha256(body).digest()).decode() + "'"
+
+
+CSP = (
+    f"default-src 'none'; script-src {csp_hash(b'script')}; style-src {csp_hash(b'style')}; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+
+class Refused(Exception):
+    """Never with status 403: the login proxy may replace that answer with its own page."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class Reservations:
+    """Counts running uploads, so parallel ones cannot fill the disk together."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sizes = []
+
+    def add(self, size):
+        with self.lock:
+            if len(self.sizes) >= MAX_UPLOADS:
+                raise Refused(503, "Other uploads are running. Try again when they finish.")
+            if shutil.disk_usage(DROPBOX).free - sum(self.sizes) - size < MIN_FREE_BYTES:
+                raise Refused(507, "There is not enough free disk space for this.")
+            self.sizes.append(size)
+
+    def remove(self, size):
+        with self.lock:
+            self.sizes.remove(size)
+
+
+reservations = Reservations()
+
+
+def clean_name(header):
+    name = re.split(r"[/\\]", unquote(header))[-1]
+    name = re.sub(r"[^\w.-]", "_", name, flags=re.ASCII)[-200:].lstrip(".-")
+    return name if name.strip("_.-") else time.strftime("drop-%Y-%m-%d-%H%M%SZ.txt", time.gmtime())
+
+
+def encrypt(source, size, target):
+    age = subprocess.Popen(["age", "-r", RECIPIENT], stdin=subprocess.PIPE, stdout=target)
+    try:
+        while size:
+            chunk = source.read(min(size, CHUNK_BYTES))
+            if not chunk:
+                raise Refused(400, "The upload was cut off.")
+            age.stdin.write(chunk)
+            size -= len(chunk)
+        age.stdin.close()
+        if age.wait() != 0:
+            raise Refused(500, "Encryption failed.")
+    except BrokenPipeError:
+        raise Refused(500, "Encryption failed.") from None
+    finally:
+        age.kill()
+        age.wait()
+        with suppress(BrokenPipeError):
+            age.stdin.close()
+
+
+def publish(part, name):
+    stem, dot, extension = name.partition(".")
+    for number in range(1, 1000):
+        suffix = f"-{number}" if number > 1 else ""
+        final = DROPBOX / f"{stem}{suffix}{dot}{extension}.age"
+        try:
+            os.link(part, final)
+            return final.name
+        except FileExistsError:
+            continue
+    raise Refused(409, "Too many files already have this name.")
+
+
+def store(source, size, name):
+    reservations.add(size)
+    try:
+        with tempfile.NamedTemporaryFile(dir=DROPBOX, prefix=".drop-", suffix=".part") as part:
+            encrypt(source, size, part)
+            os.fsync(part.fileno())
+            return publish(part.name, name)
+    finally:
+        reservations.remove(size)
+
+
+class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.0 closes after each answer, so an unread body is never taken for another request.
+    protocol_version = "HTTP/1.0"
+    timeout = 120
+
+    def handle(self):
+        try:
+            super().handle()
+        except (ConnectionError, TimeoutError):
+            pass  # The sender left
+
+    def address_string(self):
+        return "nginx"  # A unix socket has no client address
+
+    def answer(self, status, body, content_type="text/plain; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.partition("?")[0] != "/drop":
+            return self.answer(404, b"Not found")
+        self.answer(200, PAGE, "text/html; charset=utf-8")
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        try:
+            if self.path != "/drop":
+                raise Refused(404, "Not found")
+            length = self.headers.get("Content-Length", "")
+            if "Transfer-Encoding" in self.headers or not re.fullmatch(r"[0-9]{1,15}", length):
+                raise Refused(411, "The upload has no size.")
+            size = int(length)
+            if size == 0:
+                raise Refused(400, "There is nothing in it.")
+            if size > MAX_BYTES:
+                raise Refused(413, "The limit is 100 MB per file.")
+            name = store(self.rfile, size, clean_name(self.headers.get("X-Drop-Name", "")))
+            self.answer(201, name.encode())
+        except Refused as refusal:
+            self.refuse(refusal.status, str(refusal))
+        except (ConnectionError, TimeoutError):
+            raise
+        except OSError as error:
+            self.log_error("Could not save an upload: %s", error.strerror)
+            self.refuse(500, "The file could not be saved.")
+
+    def refuse(self, status, message):
+        self.answer(status, message.encode())
+        self.discard_rest()
+
+    def discard_rest(self):
+        """Closing with unread data would make nginx answer 502 instead of our message."""
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(2)
+        deadline = time.monotonic() + 5
+        with suppress(OSError):
+            while time.monotonic() < deadline and self.connection.recv(CHUNK_BYTES):
+                pass
+
+    def log_request(self, *_):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)  # HTTPServer's own expects a host and port
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    for leftover in DROPBOX.glob(".drop-*.part"):
+        with suppress(OSError):
+            leftover.unlink()
+    SOCKET.unlink(missing_ok=True)
+    Server(str(SOCKET), Handler).serve_forever()
+PY
+  (umask 077; cat > "$1/index.html") <<'HTML'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop · OpenCode</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#d4d4d8, #3f3f46); --soft: light-dark(#f4f4f5, #27272a); --dim: light-dark(#52525b, #a1a1aa); --bad: light-dark(#b91c1c, #fca5a5); }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 46rem; padding: 3rem 1.25rem; font: 16px/1.5 system-ui, sans-serif; background: light-dark(#fff, #18181b); color: light-dark(#18181b, #f4f4f5); }
+h1 { margin: 0; font-size: 1.5rem; }
+p { margin: .25rem 0 1.5rem; color: var(--dim); }
+label { display: block; margin: 1.25rem 0 .4rem; font-weight: 600; }
+textarea { width: 100%; min-height: 16rem; padding: .75rem; resize: vertical; font: 14px/1.5 ui-monospace, monospace; }
+textarea, #done { border: 1px solid var(--line); border-radius: .5rem; background: var(--soft); color: inherit; }
+ul { margin: .5rem 0 0; padding: 0; list-style: none; }
+li { display: flex; justify-content: space-between; gap: 1rem; padding: .25rem 0; overflow-wrap: anywhere; }
+button { padding: .5rem 1rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--soft); color: inherit; font: inherit; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+#send { margin-top: 1.5rem; border: 0; background: light-dark(#18181b, #f4f4f5); color: light-dark(#fff, #18181b); font-weight: 600; }
+li button { padding: 0 .6rem; }
+#status { min-height: 1.5rem; margin: 1rem 0; }
+#status.bad { color: var(--bad); }
+#done { padding: 1rem; }
+#done p { margin: 0 0 .75rem; }
+#message { display: block; margin-bottom: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Drop something for your agents</h1>
+<p>It is encrypted on arrival. Nobody can read it back from this page.</p>
+
+<label for="text">Text or secret</label>
+<textarea id="text" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" autofocus></textarea>
+
+<label for="files">Files, up to 100 MB each</label>
+<input id="files" type="file" multiple>
+<ul id="list"></ul>
+
+<button id="send" type="button">Encrypt and send</button>
+<p id="status" role="status"></p>
+
+<section id="done" hidden>
+<p>Sent. Paste this into your chat:</p>
+<code id="message"></code>
+<button id="copy" type="button">Copy message</button>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const MAX_BYTES = 100 * 1024 ** 2;
+const EXPIRED = "Your login has expired. Sign in from another tab, then send again.";
+let files = [];
+
+function showStatus(text, bad = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("bad", bad);
+}
+
+function showFiles() {
+  $("list").replaceChildren(...files.map((file) => {
+    const row = document.createElement("li");
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.onclick = () => { files = files.filter((other) => other !== file); showFiles(); };
+    row.append(file.name, remove);
+    return row;
+  }));
+}
+
+function setBusy(busy) {
+  document.querySelectorAll("button, input, textarea").forEach((element) => { element.disabled = busy; });
+}
+
+// Asked before each upload, so nothing is sent for the login page to refuse.
+async function checkLogin() {
+  const answer = await fetch("/drop", { method: "HEAD", redirect: "manual", cache: "no-store" })
+    .catch(() => { throw new Error("The server cannot be reached."); });
+  if (answer.type === "opaqueredirect" || answer.status === 401) throw new Error(EXPIRED);
+  if (!answer.ok) throw new Error(`The server answered ${answer.status}.`);
+}
+
+// fetch cannot report upload progress.
+function upload(body, label, name = "") {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("PUT", "/drop");
+    request.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+    request.setRequestHeader("X-Drop-Name", encodeURIComponent(name));
+    request.upload.onprogress = (event) => showStatus(`Sending ${label}: ${Math.floor((100 * event.loaded) / event.total)}%`);
+    request.onload = () => {
+      if (request.status === 201) return resolve(request.responseText);
+      if (request.status === 401) return reject(new Error(EXPIRED));
+      const plain = (request.getResponseHeader("Content-Type") ?? "").startsWith("text/plain");
+      reject(new Error(plain ? request.responseText : `The server answered ${request.status}.`));
+    };
+    request.onerror = () => reject(new Error("The connection was lost."));
+    request.send(body);
+  });
+}
+
+async function send() {
+  const text = $("text").value;
+  if (!text && !files.length) return showStatus("Add some text or a file first.", true);
+  const tooBig = files.find((file) => file.size > MAX_BYTES);
+  if (tooBig) return showStatus(`${tooBig.name} is over 100 MB.`, true);
+
+  const names = [];
+  let current = "the text";
+  setBusy(true);
+  $("done").hidden = true;
+  try {
+    if (text) {
+      await checkLogin();
+      names.push(await upload(new Blob([text]), current));
+      $("text").value = "";
+    }
+    while (files.length) {
+      current = files[0].name;
+      await checkLogin();
+      names.push(await upload(files[0], current, current));
+      files.shift();
+      showFiles();
+    }
+    showStatus("");
+  } catch (error) {
+    showStatus(`Could not send ${current}. ${error.message}`, true);
+  }
+  setBusy(false);
+  if (!names.length) return;
+  $("message").textContent = `I dropped ${names.map((name) => `\`${name}\``).join(", ")} in your dropbox.`;
+  $("done").hidden = false;
+}
+
+$("files").onchange = () => { files.push(...$("files").files); $("files").value = ""; showFiles(); };
+$("send").onclick = send;
+$("copy").onclick = async () => {
+  await navigator.clipboard.writeText($("message").textContent);
+  $("copy").textContent = "Copied";
+  setTimeout(() => { $("copy").textContent = "Copy message"; }, 2000);
+};
+</script>
+</body>
+</html>
+HTML
+}
+
+# Its own container, without network or secrets: it sees its code, the dropbox and a socket for nginx
+start_drop() {
+  local code="$1" sockets="$2"
+  write_drop "$code"
+  mkdir -m 700 -p "$sockets"
+  # --mount, unlike -v, never creates a missing source as root
+  docker run -d --name "$SERVE_NAME-drop" --init --pull never --restart on-failure --log-opt max-size=1m \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 256m --pids-limit 256 \
+    --mount "type=bind,src=$code,dst=/opt/drop,readonly" \
+    --mount "type=bind,src=$VIBE_HOME/dropbox,dst=/dropbox" \
+    --mount "type=bind,src=$sockets,dst=/run/drop" \
+    -e "DROP_RECIPIENT=$VIBE_DROP_RECIPIENT" --entrypoint python3 "$IMAGE_NAME" -I /opt/drop/server.py >/dev/null
+}
+
 # One long-lived server for every project in the workspace. It stays in the
 # foreground, so a service manager such as systemd owns its lifecycle.
 start_server() {
   local port=4096 suffix="${PROFILE:+-$PROFILE}" scheme=http
   local password_file="$VIBE_HOME/serve-password$suffix" tls="$VIBE_HOME/serve-tls$suffix"
   local relay="${RUNTIME_DIRECTORY:-${XDG_RUNTIME_DIR:-/tmp}/.vibe-$SERVE_NAME}"
-  local sock config docker_md host_md tls_conf="" signin="" i
+  local sock config docker_md host_md tls_conf="" signin="" drop_map="" drop_conf="" drop_md="" drop_origin i
   sock="$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   sock="${sock#unix://}"
   if ((IS_MACOS)) || [[ ! -S "$sock" ]]; then
@@ -5136,6 +5516,39 @@ start_server() {
         add_header Cache-Control no-store always;
         return 302 \"/?s#token=$OPENCODE_PASSWORD\";
       }"
+  fi
+  if [[ -n "${VIBE_DROP_URL:-}${VIBE_DROP_RECIPIENT:-}" ]]; then
+    if [[ -n "$tls_conf" && "${VIBE_DROP_URL:-}" =~ ^https://[a-z0-9.-]+(:[0-9]+)?/drop$ && "$VIBE_DROP_URL" != *:443/drop \
+      && "${VIBE_DROP_RECIPIENT:-}" =~ ^age1[0-9a-z]{58}$ ]]; then
+      drop_origin="${VIBE_DROP_URL%/drop}"
+      # Only the page itself may upload. A pattern, since a long plain map entry stops nginx from starting
+      drop_map="map \"\$request_method:\$http_x_vibe_signin:\$http_sec_fetch_site:\$http_origin\" \$drop_refused {
+    default 1;
+    \"~^(GET|HEAD):1:\" 0;
+    \"~^PUT:1:same-origin:${drop_origin//./\\.}\$\" 0;
+  }"
+      # HTTP/1.1, or nginx writes chunked uploads to disk unencrypted
+      drop_conf="location = /drop {
+      if (\$foreign) {
+        return 403;
+      }
+      if (\$drop_refused) {
+        return 403;
+      }
+      client_max_body_size 100m;
+      proxy_pass http://unix:/tmp/agent-relay/drop/drop.sock;
+      proxy_http_version 1.1;
+      proxy_request_buffering off;
+      proxy_set_header Host \$http_host;
+      proxy_set_header Authorization \"\";
+      proxy_set_header Cookie \"\";
+      proxy_read_timeout 2m;
+      proxy_send_timeout 2m;
+    }"
+      drop_md="When you need a secret or a file from the user, send them to $VIBE_DROP_URL (up to 100 MB per file). Never ask for a secret in the chat. Drops arrive in ~/.vibe/dropbox as NAME.age, encrypted with age to $VIBE_DROP_RECIPIENT, and the page gives the user a message with the file names to paste here. Pipe a dropped secret from age -d straight into a proper store, never to the screen or an unencrypted file, and delete the drop once it is stored and checked. Files the user puts there by hand are not encrypted."$'\n\n'
+    else
+      echo "$TOOL: drop page off: it needs serve-tls, VIBE_DROP_URL=https://HOST/drop and VIBE_DROP_RECIPIENT=age1..." >&2
+    fi
   fi
   local hooks="$VIBE_HOME/serve-hooks$suffix" hooks_conf="" hooks_sh="" hooks_pub=() forge_md=""
   if [[ -f "$hooks/forgejo.json" ]]; then
@@ -5220,7 +5633,7 @@ kubectl, helm, argocd, aws, gh, glab, sops, age, tofu, ansible, direnv, jq and N
 
 Each project keeps its context in .opencode/, shared by all its worktrees. On the project's default branch, BACKLOG.md and PROGRESS.md at .opencode/ root are the project-wide files. On any other branch, keep them in .opencode/branches/<branch>/ (slashes become dashes) and read the root ones for global context. MEMORY.md and .opencode/memory/ are shared.
 
-${forge_md}$MEMORY_NOTE
+${drop_md}${forge_md}$MEMORY_NOTE
 
 $GRAPHIFY_NOTE
 
@@ -5255,10 +5668,12 @@ http {
     default 0;
     "/:1" 1;
   }
+  $drop_map
   server {
     listen $port${tls_conf:+ ssl};
     $tls_conf
     absolute_redirect off;
+    $drop_conf
     location / {
       if (\$foreign) {
         return 403;
@@ -5327,7 +5742,10 @@ EOF
     vols+=(-v "${MOUNT_DIRS[$i]}:${MOUNT_TARGETS[$i]}:${MOUNT_MODES[$i]}")
   done
   config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\",\"$AGENT_MOUNT/vibe-serve.local.md\"],\"autoupdate\":false}"
-  docker rm -f "$SERVE_NAME" >/dev/null 2>&1 || true
+  docker rm -f "$SERVE_NAME" "$SERVE_NAME-drop" >/dev/null 2>&1 || true
+  if [[ -n "$drop_conf" ]]; then
+    start_drop "$VIBE_HOME/drop$suffix" "$relay/drop" || echo "$TOOL: the drop page did not start" >&2
+  fi
   # Bytecode a writable session left next to the hooks would load in their place
   rm -rf "$HOOKS_DIR/__pycache__"
   # exec skips the EXIT trap
