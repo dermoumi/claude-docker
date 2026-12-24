@@ -1001,6 +1001,15 @@ RUN if [ "$AGENT" = pi ]; then \
       curl -fsSL https://claude.ai/install.sh | bash -s -- $CLAUDE_VERSION; \
     fi \
   && curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# OpenCode bundles time zone data that goes stale, so its schedules run at the wrong hour: use the newest.
+ENV ICU_TIMEZONE_FILES_DIR=/home/$USER/.local/share/icu-tz
+RUN tz=https://api.github.com/repos/unicode-org/icu-data/contents/tzdata/icunew \
+  && v="$(curl -fsSL "$tz" | jq -r '[.[].name | select(test("^20[0-9]{2}[a-z]$"))] | max')" \
+  && mkdir -p "$ICU_TIMEZONE_FILES_DIR" && cd "$ICU_TIMEZONE_FILES_DIR" \
+  && for f in zoneinfo64 metaZones timezoneTypes windowsZones; do \
+      curl -fsSLO "https://raw.githubusercontent.com/unicode-org/icu-data/main/tzdata/icunew/$v/44/le/$f.res" || exit 1; \
+    done
 ENV PATH="/home/$USER/.local/bin:$PATH"
 ENV PI_SKIP_VERSION_CHECK=1
 RUN uv tool install graphifyy
