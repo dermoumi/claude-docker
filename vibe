@@ -79,6 +79,9 @@ usage() {
         on /drop after its login, and clear it everywhere else.
         A git config in ~/.vibe/serve-git/config is included after the
         host's ~/.gitconfig, for settings like the agents' own identity.
+        With ~/.vibe/serve-keys/age.txt, sops uses that key and the host's
+        ~/.gnupg is not mounted. A pgp-public.asc next to it is imported, so
+        sops can still encrypt to that PGP key.
         With container=NAME in ~/.vibe/.ocd-serve-config and NAME running,
         ocd opens sessions on that serve container instead of its own server" \
     home_desc="OpenCode profile P: its own login, settings and rules, kept in
@@ -412,6 +415,11 @@ elif [[ -S /tmp/gnupg_sock ]]; then
   GNUPG_SOCK=$(gpgconf --list-dir agent-socket)
   mkdir -m 700 -p "$(dirname "$GNUPG_SOCK")"
   ln -sf /tmp/gnupg_sock "$GNUPG_SOCK"
+fi
+
+if [[ -f /tmp/serve_keys/pgp-public.asc ]]; then
+  gpg -q --batch --import /tmp/serve_keys/pgp-public.asc \
+    || echo "vibe: could not import serve-keys/pgp-public.asc: encrypting to its PGP key will fail" >&2
 fi
 
 # gpg must never autostart a local agent: launching one clobbers the socket link
@@ -6146,7 +6154,12 @@ EOF
     vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT" -v "$HOOKS_DIR:$CLAUDE_MOUNT/vibe-hooks:ro")
   fi
   if [[ -f "$CLAUDE_JSON" ]]; then vols+=(-v "$CLAUDE_JSON:/tmp/host_claude_json"); fi
-  if [[ -d "$HOME/.gnupg" ]]; then vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg"); fi
+  # An age key of the agents' own, so the host's keyring stays out of their reach
+  if [[ -f "$VIBE_HOME/serve-keys$suffix/age.txt" ]]; then
+    vols+=(-v "$VIBE_HOME/serve-keys$suffix:/tmp/serve_keys:ro" -e SOPS_AGE_KEY_FILE=/tmp/serve_keys/age.txt)
+  elif [[ -d "$HOME/.gnupg" ]]; then
+    vols+=(-v "$HOME/.gnupg:/home/dev/.gnupg")
+  fi
   if [[ -d "$HOME/.ssh" ]]; then
     vols+=(-v "$HOME/.ssh:/home/dev/.ssh")
     # Files the host's ssh/sshd would act on; touch so docker doesn't create directories
