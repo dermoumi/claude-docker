@@ -5532,6 +5532,76 @@ write_ui_js() {
 (() => {
   if (window !== window.top) return;
 
+  const STORE_PREFIX = "opencode.global.dat:";
+  // Never add "permissions" here: it can hold auto-accept
+  const DEFAULT_SETTINGS = {
+    "settings.v3": {
+      general: {
+        timelineDetail: {
+          shell: { placement: "hidden", details: "collapsed" },
+          edit: { placement: "grouped", details: "collapsed" },
+          thinking: { placement: "hidden", details: "collapsed" },
+          subagents: { placement: "separate" },
+          notices: { placement: "hidden" },
+          tools: { placement: "hidden" },
+          commentary: { placement: "separate" },
+        },
+        showCustomAgents: true,
+        showTurnDiffs: false,
+        backgroundActivity: "left",
+        timelineWidth: "comfortable",
+        foldUserMessages: false,
+        wrapCodeBlocks: false,
+        newTimeline: true,
+        sidebarOrganize: "list",
+        mobileTitlebarPosition: "top",
+        followUpBehavior: "steer",
+        questionSubmitKey: "enter",
+        sharedSidePanel: true,
+        mobileDiffWrap: true,
+        transcriptMedia: true,
+        modelPresets: "group",
+        modelRoles: true,
+      },
+      appearance: { fontSize: 14, mono: "", sans: "", terminal: "", tabLayout: "vertical", reduceMotion: "system" },
+      navigation: {
+        mode: "sessions",
+        sidebarSort: "recent",
+        groupBy: "project",
+        manualGroupBy: "project",
+        rowDetails: "compact",
+        showProject: false,
+        showServer: false,
+        showTime: true,
+        showCount: true,
+        rowActions: ["pin", "hideUntilReply"],
+        hideAction: "reply",
+        subagents: false,
+      },
+    },
+    "rune.settings": {
+      appearance: "system",
+      theme: "oc-2",
+      sources: true,
+      timelineTiles: true,
+      smoothTimelineV2: true,
+      readability: true,
+      terminalPlacement: "side",
+      terminalFont: 3,
+      fileLinks: "side-panel",
+      scrollToBottomOnSubmit: true,
+    },
+  };
+
+  const seedDefaultSettings = () => {
+    const hasOpenedBefore = Object.keys(localStorage).some((key) => key.startsWith(STORE_PREFIX));
+    if (hasOpenedBefore) return;
+
+    for (const [name, settings] of Object.entries(DEFAULT_SETTINGS)) {
+      localStorage.setItem(STORE_PREFIX + name, JSON.stringify(settings));
+    }
+  };
+
   const DENY = "Deny";
   const ONCE = "Allow once";
   const ALWAYS = "Allow always";
@@ -5781,6 +5851,11 @@ write_ui_js() {
     }
   };
 
+  try {
+    seedDefaultSettings();
+  } catch (error) {
+    console.warn("vibe-ui:", error);
+  }
   swapApprovalButtons();
 })();
 JS
