@@ -5524,6 +5524,268 @@ start_drop() {
     -e "DROP_RECIPIENT=$VIBE_DROP_RECIPIENT" --entrypoint python3 "$IMAGE_NAME" -I /opt/drop/server.py >/dev/null
 }
 
+# Script the --serve proxy adds to OpenCode's page. The UI is painted on a canvas,
+# so it works through the labelled buttons the UI mirrors for screen readers.
+write_ui_js() {
+  cat > "$HOOKS_DIR/vibe-ui.js" <<'JS'
+"use strict";
+(() => {
+  if (window !== window.top) return;
+
+  const DENY = "Deny";
+  const ONCE = "Allow once";
+  const ALWAYS = "Allow always";
+  const OPTIONS = "Approval options";
+  const SETTLE_MS = 400;
+  const PRESS_TIMEOUT_MS = 3000;
+  const HIDE_SHIELD_MS = 500;
+  const DROP_MS = 700;
+  const FAILED_SHIELD_MS = 1000;
+  const OVERLAPPING = "[data-rune-a11y] :is([role=dialog], [role=alertdialog], [role=menu], [role=listbox])";
+
+  const CSS = `
+    :host { all: initial; position: fixed; z-index: 2147483647; }
+    :host([hidden]) { display: none; }
+    div, button { box-sizing: border-box; font: 500 13px/20px Inter, system-ui, sans-serif; }
+    #split { display: flex; width: 100%; height: 100%; border-radius: 6px; overflow: hidden;
+      background: var(--contrast-bg, #171717); }
+    button { border: 0; margin: 0; padding: 0; background: none; color: var(--contrast-fg, #fafafa); cursor: default; }
+    button:hover { background: color-mix(in srgb, var(--contrast-fg, #fafafa) 15%, transparent); }
+    #once { flex: 1; }
+    #more { width: 28px; border-left: 1px solid color-mix(in srgb, var(--contrast-fg, #fafafa) 30%, transparent); }
+    #menu { position: absolute; right: 0; bottom: calc(100% + 6px); width: 160px; padding: 2px; border-radius: 6px;
+      border: 1px solid var(--border, #e5e5e5); background: var(--bg-surface, #fcfcfc);
+      box-shadow: var(--shadow, 0 8px 24px rgba(0, 0, 0, .2)); }
+    #menu[hidden] { display: none; }
+    #always { width: 100%; height: 28px; padding: 0 12px; border-radius: 4px; text-align: left; color: var(--fg, #171717); }
+    #always:hover { background: color-mix(in srgb, var(--fg, #171717) 8%, transparent); }
+    .busy { opacity: .6; }`;
+
+  const getLabel = (el) => (el.getAttribute("aria-label") || el.textContent).trim();
+
+  // The mirror trails the canvas by up to a second, unless a focus event syncs it
+  const syncMirror = () => {
+    for (const mirror of document.querySelectorAll("[data-rune-a11y]")) mirror.dispatchEvent(new Event("focusin"));
+  };
+
+  // Null unless the prompt has exactly the expected buttons
+  const readPrompt = () => {
+    const cards = document.querySelectorAll("#permission-card");
+    const card = cards[0];
+    if (cards.length !== 1 || card.closest("[inert], [aria-hidden=true]")) return null;
+    const buttons = [...card.querySelectorAll("button")];
+    const only = (name) => {
+      const found = buttons.filter((button) => getLabel(button) === name);
+      return found.length === 1 ? found[0] : null;
+    };
+    const always = only(ALWAYS);
+    const options = only(OPTIONS);
+    if (!only(DENY) || !always || !options || only(ONCE)) return null;
+    const key = [location.href, getLabel(card), card.getAttribute("aria-description")].join("\n");
+    return { key, always, options };
+  };
+
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+  const swapApprovalButtons = () => {
+    let host, split, menu;
+    let seenKey = null;
+    let seenAt = 0;
+    let busy = false;
+    let failedKey = null;
+    let shieldUntil = 0;
+    let shown = false;
+    let keyboard = false;
+    let clickedSinceKeys = false;
+    let droppingUntil = 0;
+    let scheduled = false;
+    let stopped = false;
+
+    const buildButtons = () => {
+      host = document.createElement("div");
+      host.id = "vibe-approval";
+      host.hidden = true;
+      const root = host.attachShadow({ mode: "open" });
+      root.innerHTML = `<style>${CSS}</style>
+        <div id="split"><button id="once" tabindex="-1">${ONCE}</button><button id="more" tabindex="-1"
+          aria-label="More approval options">&#9662;</button></div>
+        <div id="menu" hidden><button id="always" tabindex="-1">${ALWAYS}</button></div>`;
+      split = root.getElementById("split");
+      menu = root.getElementById("menu");
+      // The canvas keeps focus, and nothing under the buttons sees the press
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+        host.addEventListener(type, (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        });
+      }
+      const onPress = (id, action) => root.getElementById(id).addEventListener("click", (event) => {
+        const settled = performance.now() - seenAt >= SETTLE_MS;
+        if (event.isTrusted && !busy && settled && performance.now() >= shieldUntil) action();
+      });
+      onPress("once", () => runPress(pressOnce));
+      onPress("always", () => runPress(pressAlways));
+      onPress("more", () => { menu.hidden = !menu.hidden; });
+      document.documentElement.append(host);
+    };
+
+    const requireSamePrompt = (key) => {
+      syncMirror();
+      const prompt = readPrompt();
+      if (prompt?.key !== key) throw new Error("the prompt changed");
+      return prompt;
+    };
+
+    const pressAlways = async (key) => requireSamePrompt(key).always.click();
+
+    const pressOnce = async (key) => {
+      if (document.querySelector(OVERLAPPING)) throw new Error("a menu is already open");
+      requireSamePrompt(key).options.click();
+      const deadline = performance.now() + PRESS_TIMEOUT_MS;
+      while (performance.now() < deadline) {
+        await nextFrame();
+        if (performance.now() >= deadline) break;
+        requireSamePrompt(key);
+        const menus = document.querySelectorAll("#popup-menu");
+        if (menus.length === 0) continue;
+        const native = menus[0];
+        if (menus.length !== 1 || getLabel(native) !== OPTIONS) throw new Error("unexpected menu");
+        const items = native.querySelectorAll("[role=menuitem]");
+        if (items.length !== 1 || getLabel(items[0]) !== ONCE) throw new Error("unexpected approval menu");
+        items[0].click();
+        return;
+      }
+      throw new Error("the approval menu did not open");
+    };
+
+    // A click meant for these buttons must not hit "Allow always" below
+    const blockClicks = (ms) => { shieldUntil = Math.max(shieldUntil, performance.now() + ms); };
+
+    // If the prompt is still there afterwards, OpenCode's own buttons come back
+    const runPress = async (action) => {
+      const key = seenKey;
+      busy = true;
+      menu.hidden = true;
+      try {
+        await action(key);
+        const deadline = performance.now() + PRESS_TIMEOUT_MS;
+        while (readPrompt()?.key === key && performance.now() < deadline) await nextFrame();
+      } catch (error) {
+        console.warn("vibe-ui:", error.message);
+      }
+      const failed = readPrompt()?.key === key;
+      if (failed) failedKey = key;
+      blockClicks(failed ? FAILED_SHIELD_MS : SETTLE_MS);
+      busy = false;
+      schedule();
+    };
+
+    const placeButtons = (prompt) => {
+      const left = prompt.always.getBoundingClientRect();
+      const right = prompt.options.getBoundingClientRect();
+      const width = right.right - left.left;
+      const visible = left.height > 0 && width > left.width && left.left >= 0 && left.top >= 0
+        && right.right <= innerWidth && left.bottom <= innerHeight && Math.abs(left.top - right.top) < 2;
+      if (!visible) return false;
+      Object.assign(host.style, {
+        left: `${left.left}px`, top: `${left.top}px`, width: `${width}px`, height: `${left.height}px`,
+      });
+      return true;
+    };
+
+    const updateButtons = () => {
+      const prompt = readPrompt();
+      if (prompt && prompt.key !== seenKey) {
+        seenAt = performance.now();
+        if (clickedSinceKeys) keyboard = false;
+        if (host) menu.hidden = true;
+      }
+      seenKey = prompt?.key ?? null;
+      if (!prompt) failedKey = null;
+      const wanted = prompt && prompt.key !== failedKey && !keyboard && !document.querySelector(OVERLAPPING);
+      if (wanted && !host) buildButtons();
+      const wasShown = shown;
+      shown = Boolean(wanted && placeButtons(prompt));
+      if (wasShown && !shown && prompt) blockClicks(HIDE_SHIELD_MS);
+      const shielding = !keyboard && (busy || performance.now() < shieldUntil);
+      if (host) {
+        host.hidden = !shown && !shielding;
+        split.classList.toggle("busy", shielding);
+        if (host.hidden) menu.hidden = true;
+      }
+      if (prompt || shielding) schedule();
+    };
+
+    // An error removes these buttons, which uncovers OpenCode's own
+    const createGuarded = (action) => (event) => {
+      if (stopped) return;
+      try {
+        action(event);
+      } catch (error) {
+        console.warn("vibe-ui:", error);
+        stopped = true;
+        observer.disconnect();
+        host?.remove();
+      }
+    };
+
+    const guardedUpdate = createGuarded(updateButtons);
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        guardedUpdate();
+      });
+    };
+
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+
+    const dropEvent = (event) => {
+      if (event.cancelable) event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+
+    // Enter presses OpenCode's focused button, so that button must be visible
+    addEventListener("keydown", createGuarded((event) => {
+      if (!event.isTrusted || !(event.key === "Tab" || event.key?.startsWith("Arrow"))) return;
+      syncMirror();
+      updateButtons();
+      if (!seenKey) return;
+      keyboard = true;
+      clickedSinceKeys = false;
+      updateButtons();
+    }), true);
+
+    // OpenCode paints a new prompt before these buttons can cover it
+    addEventListener("pointerdown", createGuarded((event) => {
+      if (!event.isTrusted) return;
+      clickedSinceKeys = true;
+      droppingUntil = 0;
+      if (host && event.composedPath().includes(host)) return;
+      if (host) menu.hidden = true;
+      syncMirror();
+      updateButtons();
+      if (!host || host.hidden) return;
+      const { left, right, top, bottom } = host.getBoundingClientRect();
+      const inside = event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom;
+      if (!inside) return;
+      droppingUntil = performance.now() + DROP_MS;
+      dropEvent(event);
+    }), true);
+    for (const type of ["mousedown", "touchstart", "pointerup", "pointercancel", "mouseup", "touchend", "click"]) {
+      addEventListener(type, (event) => {
+        if (event.isTrusted && performance.now() < droppingUntil) dropEvent(event);
+      }, { capture: true, passive: false });
+    }
+  };
+
+  swapApprovalButtons();
+})();
+JS
+}
+
 # One long-lived server for every project in the workspace. It stays in the
 # foreground, so a service manager such as systemd owns its lifecycle.
 start_server() {
@@ -5740,6 +6002,15 @@ http {
     $tls_conf
     absolute_redirect off;
     $drop_conf
+    location = /vibe-ui.js {
+      if (\$foreign) {
+        return 403;
+      }
+      default_type application/javascript;
+      add_header Cache-Control no-cache always;
+      add_header X-Content-Type-Options nosniff always;
+      alias $AGENT_MOUNT/vibe-hooks/vibe-ui.js;
+    }
     location / {
       if (\$foreign) {
         return 403;
@@ -5758,8 +6029,7 @@ http {
       proxy_request_buffering off;
       proxy_read_timeout 1d;
       proxy_send_timeout 1d;
-      # Firefox paints whatever is under the mouse over open dialogs
-      sub_filter "</head>" "<style>@supports not selector(::-webkit-scrollbar){[data-component=dialog-overlay]{pointer-events:none!important}}</style></head>";
+      sub_filter '<meta charset="utf-8">' '<meta charset="utf-8"><script src="/vibe-ui.js"></script>';
     }
   }
   $hooks_conf
@@ -5787,6 +6057,7 @@ wait -n "\$oc" "\$ng"
 stop
 EOF
   write_webhooks
+  write_ui_js
   if [[ -d "$CLAUDE_HOME" ]]; then
     vols+=(-v "$CLAUDE_HOME:$CLAUDE_MOUNT" -v "$HOOKS_DIR:$CLAUDE_MOUNT/vibe-hooks:ro")
   fi
