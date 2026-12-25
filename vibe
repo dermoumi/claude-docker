@@ -5627,6 +5627,9 @@ write_ui_js() {
   const PRESS_TIMEOUT_MS = 3000;
   const HIDE_SHIELD_MS = 500;
   const DROP_MS = 700;
+  const SYNC_MS = 50;
+  // Rows are 28px high around a 22px button
+  const ROW_MARGIN = 3 / 22;
   const FAILED_SHIELD_MS = 1000;
   const OVERLAPPING = "[data-rune-a11y] :is([role=dialog], [role=alertdialog], [role=menu], [role=listbox])";
 
@@ -5670,6 +5673,15 @@ write_ui_js() {
     if (!only(DENY) || !always || !options || only(ONCE)) return null;
     const key = [location.href, getLabel(card), card.getAttribute("aria-description")].join("\n");
     return { key, always, options };
+  };
+
+  const dropEvent = (event) => {
+    if (event.cancelable) event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+
+  const isInside = ({ left, right, top, bottom }, { clientX, clientY }) => {
+    return clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
   };
 
   const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -5829,10 +5841,13 @@ write_ui_js() {
     const observer = new MutationObserver(schedule);
     observer.observe(document.documentElement, { childList: true, subtree: true });
 
-    const dropEvent = (event) => {
-      if (event.cancelable) event.preventDefault();
-      event.stopImmediatePropagation();
-    };
+    // Covers a new prompt while it fades in, before "Allow always" is readable
+    setInterval(() => {
+      if (stopped || document.hidden) return;
+
+      syncMirror();
+      guardedUpdate();
+    }, SYNC_MS);
 
     // Enter presses OpenCode's focused button, so that button must be visible
     addEventListener("keydown", createGuarded((event) => {
@@ -5855,9 +5870,7 @@ write_ui_js() {
       syncMirror();
       updateButtons();
       if (!host || host.hidden) return;
-      const { left, right, top, bottom } = host.getBoundingClientRect();
-      const inside = event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom;
-      if (!inside) return;
+      if (!isInside(host.getBoundingClientRect(), event)) return;
       droppingUntil = performance.now() + DROP_MS;
       dropEvent(event);
     }), true);
@@ -5868,12 +5881,68 @@ write_ui_js() {
     }
   };
 
-  try {
-    seedDefaultSettings();
-  } catch (error) {
-    console.warn("vibe-ui:", error);
+  // The mirror has no element for the row itself, only for its buttons
+  const findHideButton = (event) => {
+    const list = document.getElementById("nav-sessions-scroll");
+    if (!list || !isInside(list.getBoundingClientRect(), event) || document.querySelector(OVERLAPPING)) return null;
+
+    const { left, right } = list.getBoundingClientRect();
+    const buttons = [...list.querySelectorAll("button")].filter((button) => getLabel(button) === "Hide");
+    const isOnRow = (button) => {
+      const { top, bottom, height } = button.getBoundingClientRect();
+      const margin = height * ROW_MARGIN;
+      return height > 0 && isInside({ left, right, top: top - margin, bottom: bottom + margin }, event);
+    };
+    return buttons.find(isOnRow) ?? null;
+  };
+
+  const hideOnMiddleClick = () => {
+    let pressed = null;
+    const listen = (type, action) => {
+      addEventListener(type, (event) => {
+        if (event.isTrusted && event.button === 1) action(event);
+      }, true);
+    };
+
+    const cancelPress = () => { pressed = null; };
+
+    // A release outside the window may never arrive
+    for (const type of ["pointerdown", "pointercancel"]) addEventListener(type, cancelPress, true);
+    addEventListener("blur", cancelPress);
+
+    listen("pointerdown", (event) => {
+      syncMirror();
+      pressed = findHideButton(event);
+      if (pressed) dropEvent(event);
+    });
+    // Dropping these also stops the middle-click paste on Linux
+    for (const type of ["mousedown", "pointerup", "mouseup"]) {
+      listen(type, (event) => {
+        if (!pressed) return;
+
+        dropEvent(event);
+        // No auxclick follows a release away from the row
+        if (type === "mouseup" && findHideButton(event) !== pressed) cancelPress();
+      });
+    }
+    listen("auxclick", (event) => {
+      if (!pressed) return;
+
+      const button = pressed;
+      cancelPress();
+      dropEvent(event);
+      syncMirror();
+      if (findHideButton(event) === button) button.click();
+    });
+  };
+
+  for (const setup of [seedDefaultSettings, swapApprovalButtons, hideOnMiddleClick]) {
+    try {
+      setup();
+    } catch (error) {
+      console.warn("vibe-ui:", error);
+    }
   }
-  swapApprovalButtons();
 })();
 JS
 }
