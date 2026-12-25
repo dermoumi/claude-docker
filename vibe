@@ -3763,6 +3763,50 @@ export default {
   },
 };
 TS
+# The composer's / menu lists only commands, and blocks Enter on anything else
+install_oc_plugin vibe-skill-commands <<'TS'
+export default {
+  id: "vibe-skill-commands",
+  async setup(ctx: any) {
+    let skills: any[] = [];
+    // Built-in commands come first and would be replaced; the user's own come later and win
+    const builtIn = new Set((await ctx.command.list()).data.map((command: any) => command.name));
+
+    const runSkill = (id: string) => async ({ sessionID, prompt, delivery }: any) => {
+      // Mentions count from the typed /name, and the commit guard looks for it
+      const text = prompt.text ? `/${id} ${prompt.text}` : `/${id}`;
+      const others = (prompt.skills ?? []).filter((skill: any) => skill.id !== id);
+      await ctx.session.prompt({ ...prompt, sessionID, delivery, text, skills: [{ id }, ...others] });
+    };
+
+    await ctx.command.transform((editor: any) => {
+      for (const { id, description } of skills) {
+        // An id with a space could pass for another command, like "sync x"
+        if (/^[\w.-]+$/.test(id) && !builtIn.has(id)) editor.add({ name: id, description, execute: runSkill(id) });
+      }
+    });
+
+    // OpenCode sends no skill.updated event when a plugin reload brings skills back, so poll
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const refresh = async () => {
+      try {
+        const latest = (await ctx.skill.list()).data;
+        const describe = (list: any[]) => JSON.stringify(list.map(({ id, description }) => [id, description]));
+        if (!stopped && describe(latest) !== describe(skills)) {
+          skills = latest;
+          await ctx.command.reload();
+        }
+      } catch (e) {
+        console.warn("vibe-skill-commands", e);
+      }
+      if (!stopped) timer = setTimeout(refresh, 1000);
+    };
+    timer = setTimeout(refresh, 0);
+    return () => { stopped = true; clearTimeout(timer); };
+  },
+};
+TS
 # A self-update would replace the binary the image installed; opus is the default model
 python3 - "$AGENT_HOME/opencode.json" <<'PY'
 import json, os, sys
