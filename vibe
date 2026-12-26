@@ -6288,7 +6288,8 @@ EOF
   for i in "${!MOUNT_DIRS[@]}"; do
     vols+=(-v "${MOUNT_DIRS[$i]}:${MOUNT_TARGETS[$i]}:${MOUNT_MODES[$i]}")
   done
-  config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\",\"$AGENT_MOUNT/vibe-serve.local.md\"],\"autoupdate\":false}"
+  # The web UI asks for session assets even while they are off, a 503 each time
+  config="{\"instructions\":[\"$AGENT_MOUNT/vibe-serve.md\",\"$AGENT_MOUNT/vibe-serve.local.md\"],\"autoupdate\":false,\"experimental\":{\"session_asset\":true}}"
   docker rm -f "$SERVE_NAME" "$SERVE_NAME-drop" >/dev/null 2>&1 || true
   if [[ -n "$drop_conf" ]]; then
     start_drop "$VIBE_HOME/drop$suffix" "$relay/drop" || echo "$TOOL: the drop page did not start" >&2
